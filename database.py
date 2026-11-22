@@ -125,6 +125,20 @@ def obter_mapa_status_midias():
         mapa = {**em_fila, **salvos}
         return mapa
 
+def media_existe_ou_na_fila(media_id):
+    """Retorna True se o media_id já estiver concluído na biblioteca ou ativo/pendente na fila."""
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT 1 FROM midias WHERE media_id = ? AND status = 'COMPLETED' LIMIT 1", (media_id,))
+        if cursor.fetchone():
+            return True
+
+        cursor.execute(
+            "SELECT 1 FROM fila WHERE media_id = ? AND status IN ('PENDING', 'PROCESSING', 'COMPLETED') LIMIT 1",
+            (media_id,)
+        )
+        return cursor.fetchone() is not None
+
 # --- FILA DE ESPERA ---
 def adicionar_a_fila(media_id, tipo, tmdb_id, titulo, ano, qualidade, url_fonte, tmdb_info):
     with get_connection() as conn:

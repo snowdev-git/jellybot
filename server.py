@@ -19,7 +19,8 @@ from database import (
     listar_fila,
     remover_item_fila,
     resetar_item_fila,
-    obter_mapa_status_midias
+    obter_mapa_status_midias,
+    media_existe_ou_na_fila
 )
 from downloader import buscar_fontes_indexadores, processar_e_hospedar_midia
 
@@ -488,6 +489,118 @@ async def api_add_queue(request):
     return web.json_response({"success": True, "message": f"{titulo} adicionado à fila!"})
 
 
+async def api_import_links(request):
+    try:
+        reader = await request.multipart()
+        field = await reader.next()
+        if not field or field.name != 'file':
+            return web.json_response({"success": False, "message": "Envie um arquivo JSON no campo 'file'."}, status=400)
+
+        conteudo = await field.read(decode=True)
+        dados = json.loads(conteudo.decode('utf-8'))
+        itens = dados.get("itens", []) if isinstance(dados, dict) else dados
+
+        if not isinstance(itens, list) or not itens:
+            return web.json_response({"success": False, "message": "Arquivo JSON vazio ou formato inválido."}, status=400)
+
+        adicionados = 0
+        ignorados_duplicados = 0
+        ignorados_invalidos = 0
+        series_afetadas = set()
+
+        for item in itens:
+            if not isinstance(item, dict):
+                ignorados_invalidos += 1
+                continue
+
+            url = str(item.get("url", "")).strip()
+            tipo_raw = str(item.get("tipo", "tv")).strip().lower()
+            tipo = "movie" if tipo_raw in ("movie", "filme") else "series"
+            tmdb_id = str(item.get("tmdb_id") or item.get("id") or "0").strip()
+            titulo_base = re.sub(r'[\\/*?:"<>|]', "", str(item.get("titulo") or item.get("title") or item.get("name") or "Mídia")).strip()
+            qualidade = str(item.get("qualidade") or "1080p FHD (DUBLADO 🇧🇷)").strip()
+
+            if not url.startswith("http"):
+                ignorados_invalidos += 1
+                continue
+
+            if "LEGENDADO" in qualidade.upper() and "DUBLADO" not in qualidade.upper():
+                ignorados_invalidos += 1
+                continue
+
+            if tipo == "movie":
+                ano = str(item.get("ano") or item.get("release_date") or "0000")[:4]
+                nome_slug = re.sub(r'\W+', '_', titulo_base).lower()
+                media_id = f"movie_{tmdb_id}_{nome_slug}_{ano}"
+                titulo = f"{titulo_base} ({ano})" if ano and ano != "0000" else titulo_base
+                tmdb_info = {
+                    "id": tmdb_id,
+                    "title": titulo_base,
+                    "release_date": f"{ano}-01-01"
+                }
+            else:
+                try:
+                    season = int(item.get("season", 1))
+                    episode = int(item.get("episode", 1))
+                except Exception:
+                    ignorados_invalidos += 1
+                    continue
+
+                ano = str(item.get("ano") or item.get("first_air_date") or "0000")[:4]
+                media_id = f"tv_{tmdb_id}_s{season:02d}e{episode:02d}"
+                titulo = f"{titulo_base} S{season:02d}E{episode:02d}"
+                tmdb_info = {
+                    "id": tmdb_id,
+                    "name": titulo_base,
+                    "season_number": season,
+                    "episode_number": episode,
+                    "first_air_date": f"{ano}-01-01"
+                }
+
+            if media_existe_ou_na_fila(media_id):
+                ignorados_duplicados += 1
+                continue
+
+            adicionar_a_fila(
+                media_id=media_id,
+                tipo=tipo,
+                tmdb_id=tmdb_id,
+                titulo=titulo,
+                ano=ano,
+                qualidade=qualidade,
+                url_fonte=url,
+                tmdb_info=tmdb_info
+            )
+            adicionados += 1
+            if tipo == "series" and tmdb_id and tmdb_id != "0":
+                series_afetadas.add(str(tmdb_id))
+
+        for sid in series_afetadas:
+            _CACHE_STATUS_SERIES.pop(sid, None)
+
+        if adicionados > 0:
+            msg_notif = (
+                f"📥 **[JellyBot Web] Importação de Links Concluída!**\n\n"
+                f"✅ **Adicionados à fila:** `{adicionados}`\n"
+                f"⏭️ **Ignorados (duplicados):** `{ignorados_duplicados}`\n"
+                f"⚠️ **Ignorados (inválidos/não dublados):** `{ignorados_invalidos}`"
+            )
+            await notificar_telegram_admin(msg_notif)
+
+        return web.json_response({
+            "success": True,
+            "adicionados": adicionados,
+            "ignorados_duplicados": ignorados_duplicados,
+            "ignorados_invalidos": ignorados_invalidos,
+            "message": f"Importação concluída: {adicionados} adicionado(s), {ignorados_duplicados} duplicado(s)."
+        })
+    except json.JSONDecodeError:
+        return web.json_response({"success": False, "message": "Arquivo JSON inválido ou malformado."}, status=400)
+    except Exception as e:
+        logger.error(f"❌ Erro ao importar lote JSON: {e}")
+        return web.json_response({"success": False, "message": str(e)}, status=500)
+
+
 async def api_add_season_queue(request):
     try:
         data = await request.json()
@@ -787,8 +900,14 @@ async def handle_web_app(request):
                     <button onclick="filtrarFila('completed')" id="q-filter-completed" class="px-4 py-2 rounded-xl transition text-slate-400 hover:text-white">✅ Concluídos</button>
                 </div>
 
-                <button id="btn-toggle-pause" onclick="alternarPausaFila()" class="px-5 py-2.5 rounded-xl font-extrabold text-xs transition flex items-center gap-2 shadow-lg w-full lg:w-auto justify-center">
-                </button>
+                <div class="flex flex-wrap items-center gap-2 w-full lg:w-auto justify-center lg:justify-end">
+                    <input type="file" id="import-json-input" accept=".json,application/json" class="hidden" onchange="importarLinksJSON(this)">
+                    <button onclick="document.getElementById('import-json-input').click()" class="px-4 py-2.5 rounded-xl font-extrabold text-xs transition flex items-center gap-2 bg-indigo-600 hover:bg-indigo-500 text-white shadow-lg shadow-indigo-600/20">
+                        <i class="fa-solid fa-file-import"></i> Importar JSON
+                    </button>
+                    <button id="btn-toggle-pause" onclick="alternarPausaFila()" class="px-5 py-2.5 rounded-xl font-extrabold text-xs transition flex items-center gap-2 shadow-lg">
+                    </button>
+                </div>
             </div>
             <div id="queue-list" class="space-y-4"></div>
         </div>
@@ -883,6 +1002,34 @@ async def handle_web_app(request):
                 toast.classList.add('translate-y-4', 'opacity-0');
                 setTimeout(() => toast.remove(), 300);
             }, 4000);
+        }
+
+        async function importarLinksJSON(inputEl) {
+            const file = inputEl.files && inputEl.files[0];
+            if (!file) return;
+
+            const formData = new FormData();
+            formData.append('file', file);
+
+            showToast(`📤 Importando ${file.name}...`, 'info');
+            try {
+                const res = await fetch('/api/import-links', {
+                    method: 'POST',
+                    body: formData
+                }).then(r => r.json());
+
+                if (res.success) {
+                    showToast(`✅ ${res.message}`, 'success');
+                    filtrarFila('active');
+                    atualizarFilaEBiblioteca();
+                } else {
+                    showToast(`❌ ${res.message || 'Falha ao importar JSON'}`, 'error');
+                }
+            } catch (e) {
+                showToast(`❌ Erro de rede ao importar: ${e}`, 'error');
+            } finally {
+                inputEl.value = '';
+            }
         }
 
         async function monitorarNotificacoesFila() {
@@ -1509,6 +1656,7 @@ async def iniciar_servidor():
     app.router.add_get("/api/queue", api_get_queue)
     app.router.add_post("/api/queue/retry", api_retry_queue)
     app.router.add_post("/api/queue/delete", api_delete_queue)
+    app.router.add_post("/api/import-links", api_import_links)
 
     app.router.add_get("/api/catalog/movies", api_catalog_movies)
     app.router.add_get("/api/catalog/series", api_catalog_series)
