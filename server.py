@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import time
 import asyncio
 import requests
 import aiohttp
@@ -23,10 +24,14 @@ from database import (
 from downloader import buscar_fontes_indexadores, processar_e_hospedar_midia
 
 FILA_PAUSADA = False
+_CACHE_STATUS_SERIES = {}
+_TTL_CACHE_SERIES = 600  # 10 minutos
+
 
 def e_fonte_dublada(qualidade_str: str) -> bool:
     q = str(qualidade_str).upper()
     return "DUBLADO" in q and "LEGENDADO" not in q
+
 
 async def notificar_telegram_admin(texto: str, caminho_file: str = None):
     if Config.ADMIN_ID and Config.ADMIN_ID != 0:
@@ -37,6 +42,117 @@ async def notificar_telegram_admin(texto: str, caminho_file: str = None):
                 await client.send_message(Config.ADMIN_ID, texto, parse_mode='md')
         except Exception as e:
             logger.warning(f"⚠️ Não foi possível enviar notificação ao Admin ({Config.ADMIN_ID}): {e}")
+
+
+def _episodio_ja_lancado(ep: dict, hoje_str: str) -> bool:
+    air_date = str(ep.get("air_date") or "").strip()
+    if not air_date:
+        return True
+    return air_date <= hoje_str
+
+
+async def avaliar_estado_serie_tmdb(session: aiohttp.ClientSession, tmdb_id: str, salvos_series: list, fila_itens: list) -> dict:
+    """
+    Retorna o estado da série com base nos episódios lançados no TMDB vs. baixados/na fila:
+      - 'COMPLETA': todos os episódios lançados até hoje já estão concluídos (COMPLETED)
+      - 'NOVO_EPISODIO': há episódios já lançados que ainda não estão concluídos (e série já iniciada ou monitorada)
+      - 'PARCIAL': série iniciada com episódios pendentes/em andamento ou temporadas ainda não lançadas
+      - 'NAO_BAIXADA': nenhum episódio concluído ainda
+    """
+    agora = time.time()
+    cache_key = str(tmdb_id)
+    cached = _CACHE_STATUS_SERIES.get(cache_key)
+
+    baixados_set = set()
+    em_fila_set = set()
+
+    for m in salvos_series:
+        if str(m.get("tipo")) == "series" and str(m.get("status")) == "COMPLETED":
+            match = re.match(r"^tv_(\d+)_s(\d+)e(\d+)$", str(m.get("media_id", "")))
+            if match and match.group(1) == cache_key:
+                baixados_set.add((int(match.group(2)), int(match.group(3))))
+
+    for f in fila_itens:
+        if str(f.get("tipo")) == "series" and f.get("status") in ("PENDING", "PROCESSING"):
+            match = re.match(r"^tv_(\d+)_s(\d+)e(\d+)$", str(f.get("media_id", "")))
+            if match and match.group(1) == cache_key:
+                em_fila_set.add((int(match.group(2)), int(match.group(3))))
+
+    if cached and (agora - cached["ts"]) < _TTL_CACHE_SERIES:
+        dados_tmdb = cached["dados"]
+    else:
+        dados_tmdb = None
+        try:
+            url_tv = f"https://api.themoviedb.org/3/tv/{tmdb_id}?api_key={Config.TMDB_API_KEY}&language=pt-BR"
+            async with session.get(url_tv, timeout=8) as resp_tv:
+                if resp_tv.status == 200:
+                    tv_json = await resp_tv.json()
+                    seasons = [s for s in (tv_json.get("seasons") or []) if int(s.get("season_number", 0)) > 0]
+                    hoje_str = time.strftime("%Y-%m-%d")
+
+                    lancados = []
+                    nao_lancados = []
+
+                    for s in seasons:
+                        s_num = int(s.get("season_number", 1))
+                        url_s = f"https://api.themoviedb.org/3/tv/{tmdb_id}/season/{s_num}?api_key={Config.TMDB_API_KEY}&language=pt-BR"
+                        async with session.get(url_s, timeout=8) as resp_s:
+                            if resp_s.status == 200:
+                                s_json = await resp_s.json()
+                                for ep in (s_json.get("episodes") or []):
+                                    ep_num = int(ep.get("episode_number", 1))
+                                    tupla = (s_num, ep_num)
+                                    if _episodio_ja_lancado(ep, hoje_str):
+                                        lancados.append(tupla)
+                                    else:
+                                        nao_lancados.append(tupla)
+
+                    dados_tmdb = {
+                        "status_serie_tmdb": tv_json.get("status", ""),
+                        "lancados": lancados,
+                        "nao_lancados": nao_lancados,
+                        "total_lancados": len(lancados)
+                    }
+                    _CACHE_STATUS_SERIES[cache_key] = {"ts": agora, "dados": dados_tmdb}
+        except Exception as e:
+            logger.warning(f"⚠️ Falha ao consultar temporadas do TMDB para série {tmdb_id}: {e}")
+
+    if not dados_tmdb:
+        return {
+            "estado_serie": "PARCIAL" if baixados_set else "NAO_BAIXADA",
+            "total_baixados": len(baixados_set),
+            "total_lancados": 0,
+            "novos_disponiveis": 0,
+            "proximo_ep": None
+        }
+
+    lancados = dados_tmdb["lancados"]
+    faltando_lancados = [ep for ep in lancados if ep not in baixados_set]
+    faltando_sem_fila = [ep for ep in faltando_lancados if ep not in em_fila_set]
+
+    proximo_ep = None
+    if faltando_sem_fila:
+        proximo_ep = {"season": faltando_sem_fila[0][0], "episode": faltando_sem_fila[0][1]}
+    elif faltando_lancados:
+        proximo_ep = {"season": faltando_lancados[0][0], "episode": faltando_lancados[0][1]}
+
+    if len(lancados) > 0 and len(faltando_lancados) == 0:
+        estado_serie = "COMPLETA"
+    elif len(baixados_set) > 0 and len(faltando_sem_fila) > 0:
+        estado_serie = "NOVO_EPISODIO"
+    elif len(baixados_set) > 0:
+        estado_serie = "PARCIAL"
+    else:
+        estado_serie = "NAO_BAIXADA"
+
+    return {
+        "estado_serie": estado_serie,
+        "total_baixados": len(baixados_set),
+        "total_lancados": len(lancados),
+        "novos_disponiveis": len(faltando_sem_fila),
+        "proximo_ep": proximo_ep
+    }
+
 
 async def worker_fila_processamento():
     global FILA_PAUSADA
@@ -106,6 +222,8 @@ async def worker_fila_processamento():
                     )
 
                     if sucesso:
+                        if tipo == "series" and tmdb_info.get("id"):
+                            _CACHE_STATUS_SERIES.pop(str(tmdb_info.get("id")), None)
                         atualizar_status_fila(item_id, 'COMPLETED', '✅ Processado com sucesso e ativo no Jellyfin!')
                         logger.info(f"🎉 [FILA] Item {titulo} concluído com sucesso!")
                         msg_sucesso = (
@@ -126,6 +244,7 @@ async def worker_fila_processamento():
         except Exception as e:
             logger.error(f"⚠️ Erro no worker da fila: {e}")
             await asyncio.sleep(5)
+
 
 async def handle_stream(request):
     media_id = request.match_info.get("media_id")
@@ -224,6 +343,7 @@ async def handle_stream(request):
         logger.error(f"❌ Erro ao servir stream {media_id}: {e}")
         return web.Response(status=500, text=f"Erro interno no servidor de streaming: {e}")
 
+
 async def api_search(request):
     q = request.query.get('q', '').strip()
     tipo = request.query.get('tipo', 'movie')
@@ -233,26 +353,32 @@ async def api_search(request):
     try:
         res = requests.get(url, timeout=10).json().get("results", [])[:12]
         mapa_status = obter_mapa_status_midias()
-        
-        for item in res:
-            if tipo == 'movie':
-                nome_limpo = re.sub(r'[\\/*?:"<>|]', "", str(item.get("title", "Filme"))).strip()
-                ano = str(item.get("release_date", "0000"))[:4]
-                nome_slug = re.sub(r'\W+', '_', nome_limpo).lower()
-                media_id = f"movie_{item.get('id')}_{nome_slug}_{ano}"
-            else:
-                media_id = f"tv_show_{item.get('id')}"
-            
-            item['status_local'] = mapa_status.get(media_id)
-            
+        salvos_series = listar_midias("series") if tipo == 'tv' else []
+        fila_itens = listar_fila() if tipo == 'tv' else []
+
+        async with aiohttp.ClientSession() as session:
+            for item in res:
+                if tipo == 'movie':
+                    nome_limpo = re.sub(r'[\\/*?:"<>|]', "", str(item.get("title", "Filme"))).strip()
+                    ano = str(item.get("release_date", "0000"))[:4]
+                    nome_slug = re.sub(r'\W+', '_', nome_limpo).lower()
+                    media_id = f"movie_{item.get('id')}_{nome_slug}_{ano}"
+                    item['status_local'] = mapa_status.get(media_id)
+                else:
+                    media_id = f"tv_show_{item.get('id')}"
+                    item['status_local'] = mapa_status.get(media_id)
+                    estado_info = await avaliar_estado_serie_tmdb(session, str(item.get('id')), salvos_series, fila_itens)
+                    item.update(estado_info)
+
         return web.json_response(res)
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
 
+
 async def api_details(request):
     tmdb_id = request.query.get('tmdb_id')
     tipo = request.query.get('tipo', 'movie')
-    
+
     url = f"https://api.themoviedb.org/3/{tipo}/{tmdb_id}?api_key={Config.TMDB_API_KEY}&language=pt-BR&append_to_response=external_ids"
     try:
         res = requests.get(url, timeout=10).json()
@@ -264,29 +390,39 @@ async def api_details(request):
             nome_slug = re.sub(r'\W+', '_', nome_limpo).lower()
             media_id = f"movie_{res.get('id')}_{nome_slug}_{ano}"
             res['status_local'] = mapa_status.get(media_id)
+        else:
+            salvos_series = listar_midias("series")
+            fila_itens = listar_fila()
+            async with aiohttp.ClientSession() as session:
+                estado_info = await avaliar_estado_serie_tmdb(session, str(tmdb_id), salvos_series, fila_itens)
+                res.update(estado_info)
 
         return web.json_response(res)
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
 
+
 async def api_episodes(request):
     tmdb_id = request.query.get('tmdb_id')
     season = request.query.get('season', '1')
-    
+
     url = f"https://api.themoviedb.org/3/tv/{tmdb_id}/season/{season}?api_key={Config.TMDB_API_KEY}&language=pt-BR"
     try:
         res = requests.get(url, timeout=10).json()
         episodes = res.get('episodes', [])
         mapa_status = obter_mapa_status_midias()
+        hoje_str = time.strftime("%Y-%m-%d")
 
         for ep in episodes:
             ep_num = ep.get('episode_number', 1)
             media_id = f"tv_{tmdb_id}_s{int(season):02d}e{int(ep_num):02d}"
             ep['status_local'] = mapa_status.get(media_id)
+            ep['lancado'] = _episodio_ja_lancado(ep, hoje_str)
 
         return web.json_response(episodes)
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
+
 
 async def api_sources(request):
     tmdb_id = request.query.get('tmdb_id')
@@ -318,6 +454,7 @@ async def api_sources(request):
     except Exception as e:
         return web.json_response({"error": str(e)}, status=500)
 
+
 async def api_add_queue(request):
     data = await request.json()
     tipo = data.get("tipo")
@@ -342,11 +479,14 @@ async def api_add_queue(request):
         ano = str(tmdb_info.get("first_air_date", "0000"))[:4]
 
     adicionar_a_fila(media_id, tipo, tmdb_info.get('id'), titulo, ano, qualidade, url_fonte, tmdb_info)
-    
+    if tipo == "series" and tmdb_info.get("id"):
+        _CACHE_STATUS_SERIES.pop(str(tmdb_info.get("id")), None)
+
     msg_add = f"📥 **[Web UI] Novo Item Adicionado à Fila:**\n🎬 `{titulo}`\n🎧 Qualidade: `{qualidade}`"
     await notificar_telegram_admin(msg_add)
 
     return web.json_response({"success": True, "message": f"{titulo} adicionado à fila!"})
+
 
 async def api_add_season_queue(request):
     try:
@@ -365,13 +505,19 @@ async def api_add_season_queue(request):
             return web.json_response({"success": False, "message": "Nenhum episódio encontrado na temporada."}, status=404)
 
         mapa_status = obter_mapa_status_midias()
+        hoje_str = time.strftime("%Y-%m-%d")
         adicionados = 0
         ja_existentes = 0
+        nao_lancados = 0
 
         nome_limpo = re.sub(r'[\\/*?:"<>|]', "", str(res_tv.get("name", "Serie"))).strip()
         ano = str(res_tv.get("first_air_date", "0000"))[:4]
 
         for ep in episodes:
+            if not _episodio_ja_lancado(ep, hoje_str):
+                nao_lancados += 1
+                continue
+
             ep_num = int(ep.get('episode_number', 1))
             media_id = f"tv_{tmdb_id}_s{season_num:02d}e{ep_num:02d}"
 
@@ -390,6 +536,8 @@ async def api_add_season_queue(request):
             )
             adicionados += 1
 
+        _CACHE_STATUS_SERIES.pop(str(tmdb_id), None)
+
         nome_serie = res_tv.get('name', 'Série')
         msg_notif = (
             f"⚡ **[JellyBot Web] Temporada {season_num} adicionada à fila!**\n\n"
@@ -400,15 +548,21 @@ async def api_add_season_queue(request):
         )
         await notificar_telegram_admin(msg_notif)
 
+        msg_res = f"Temporada {season_num}: {adicionados} episódios na fila!"
+        if adicionados == 0 and nao_lancados > 0:
+            msg_res = f"Temporada {season_num}: nenhum novo episódio lançado até hoje."
+
         return web.json_response({
             "success": True,
             "adicionados": adicionados,
             "ja_existentes": ja_existentes,
-            "message": f"Temporada {season_num}: {adicionados} episódios na fila!"
+            "nao_lancados": nao_lancados,
+            "message": msg_res
         })
     except Exception as e:
         logger.error(f"Erro ao adicionar temporada: {e}")
         return web.json_response({"success": False, "message": str(e)}, status=500)
+
 
 async def api_toggle_queue_pause(request):
     global FILA_PAUSADA
@@ -417,16 +571,19 @@ async def api_toggle_queue_pause(request):
     await notificar_telegram_admin(f"⚙️ **[JellyBot Web] Estado da Fila:** `{status_str}`")
     return web.json_response({"success": True, "fila_pausada": FILA_PAUSADA})
 
+
 async def api_get_queue(request):
     fila = listar_fila()
     salvos = listar_midias()
     return web.json_response({"fila": fila, "salvos": salvos, "fila_pausada": FILA_PAUSADA})
+
 
 async def api_retry_queue(request):
     data = await request.json()
     item_id = data.get("id")
     resetar_item_fila(item_id)
     return web.json_response({"success": True})
+
 
 async def api_delete_queue(request):
     data = await request.json()
@@ -436,7 +593,11 @@ async def api_delete_queue(request):
         remover_item_fila(item_id)
     if media_id:
         remover_midia(media_id)
+        match = re.match(r"^tv_(\d+)_", str(media_id))
+        if match:
+            _CACHE_STATUS_SERIES.pop(match.group(1), None)
     return web.json_response({"success": True})
+
 
 async def api_catalog_movies(request):
     api_key = Config.TMDB_API_KEY
@@ -451,6 +612,7 @@ async def api_catalog_movies(request):
     except Exception as e:
         return web.json_response({"status": "error", "message": str(e)}, status=500)
 
+
 async def api_catalog_series(request):
     api_key = Config.TMDB_API_KEY
     url = f"https://api.themoviedb.org/3/tv/on_the_air?api_key={api_key}&language=pt-BR&page=1"
@@ -464,11 +626,15 @@ async def api_catalog_series(request):
     except Exception as e:
         return web.json_response({"status": "error", "message": str(e)}, status=500)
 
+
 async def api_series_continue(request):
     salvos = listar_midias("series")
+    fila_itens = listar_fila()
     series_map = {}
-    
+
     for item in salvos:
+        if str(item.get("status")) != "COMPLETED":
+            continue
         mid = item.get("media_id", "")
         match = re.match(r"tv_(\d+)_s(\d+)e(\d+)", mid)
         if match:
@@ -493,17 +659,25 @@ async def api_series_continue(request):
         for tmdb_id, info in series_map.items():
             try:
                 url = f"https://api.themoviedb.org/3/tv/{tmdb_id}?api_key={api_key}&language=pt-BR"
-                async with session.get(url, timeout=5) as resp:
+                async with session.get(url, timeout=6) as resp:
                     if resp.status == 200:
                         data = await resp.json()
                         info["poster_path"] = data.get("poster_path")
                         info["nome"] = data.get("name", info["titulo"])
                         info["vote_average"] = data.get("vote_average", 0)
-                        resultado.append(info)
             except Exception:
-                resultado.append(info)
+                pass
+
+            estado_info = await avaliar_estado_serie_tmdb(session, str(tmdb_id), salvos, fila_itens)
+            info.update(estado_info)
+            resultado.append(info)
+
+    # Prioriza séries com NOVO_EPISODIO no topo, depois PARCIAL, e por último COMPLETA
+    prioridade = {"NOVO_EPISODIO": 0, "PARCIAL": 1, "COMPLETA": 2, "NAO_BAIXADA": 3}
+    resultado.sort(key=lambda x: prioridade.get(x.get("estado_serie"), 4))
 
     return web.json_response({"status": "success", "results": resultado})
+
 
 async def handle_web_app(request):
     html = """<!DOCTYPE html>
@@ -549,13 +723,12 @@ async def handle_web_app(request):
             </div>
 
             <div id="home-dashboard" class="space-y-8">
-                <!-- AQUI ESTÁ A TUA LISTA DE CONTINUAR! -->
                 <div id="container-continue-series" class="hidden space-y-4">
                     <div class="flex items-center justify-between">
                         <h3 class="text-xl font-extrabold text-emerald-400 flex items-center gap-2">
                             <i class="fa-solid fa-play-circle"></i> Séries em Andamento / Continuar
                         </h3>
-                        <span class="text-xs text-slate-400 font-semibold">Baseado no acervo local</span>
+                        <span class="text-xs text-slate-400 font-semibold">Baseado no acervo local e lançamentos</span>
                     </div>
                     <div id="home-continue-grid" class="grid grid-cols-2 md:grid-cols-4 gap-6"></div>
                 </div>
@@ -671,6 +844,20 @@ async def handle_web_app(request):
         let filtroBibliotecaAtual = 'all';
         let filtroFilaAtual = 'active';
 
+        function renderBadgeSerie(estado, novosDisponiveis = 0) {
+            if (estado === 'COMPLETA') {
+                return '<span class="bg-emerald-500 text-slate-950 font-black text-[10px] px-2.5 py-1 rounded-full shadow-lg"><i class="fa-solid fa-check-double mr-1"></i>SÉRIE COMPLETA</span>';
+            }
+            if (estado === 'NOVO_EPISODIO') {
+                const qtd = novosDisponiveis > 0 ? ` (${novosDisponiveis})` : '';
+                return `<span class="bg-amber-400 text-slate-950 font-black text-[10px] px-2.5 py-1 rounded-full shadow-lg animate-pulse"><i class="fa-solid fa-sparkles mr-1"></i>EPISÓDIO NOVO${qtd}</span>`;
+            }
+            if (estado === 'PARCIAL') {
+                return '<span class="bg-sky-500 text-slate-950 font-black text-[10px] px-2.5 py-1 rounded-full shadow-lg"><i class="fa-solid fa-clock mr-1"></i>EM ANDAMENTO</span>';
+            }
+            return '';
+        }
+
         function showToast(mensagem, tipo = 'info') {
             const container = document.getElementById('toast-container');
             if(!container) return;
@@ -749,7 +936,6 @@ async def handle_web_app(request):
         }
 
         async function carregarDashboardHome() {
-            // AQUI É ONDE FALTAVA A CHAMADA PARA A LISTA CONTINUAR!
             try {
                 const resCont = await fetch('/api/series/continue').then(r => r.json());
                 if (resCont.results && resCont.results.length > 0) {
@@ -757,15 +943,35 @@ async def handle_web_app(request):
                     resCont.results.forEach(item => {
                         const poster = item.poster_path ? `https://image.tmdb.org/t/p/w500${item.poster_path}` : 'https://via.placeholder.com/300x450';
                         const ultEpText = `S${String(item.ultimo_s).padStart(2,'0')}E${String(item.ultimo_ep).padStart(2,'0')}`;
+                        const estado = item.estado_serie || 'PARCIAL';
+                        const badge = renderBadgeSerie(estado, item.novos_disponiveis || 0);
+
+                        let acaoBtn = '';
+                        if (estado === 'COMPLETA') {
+                            acaoBtn = `
+                            <button class="w-full bg-emerald-950/80 text-emerald-300 border border-emerald-500/30 font-extrabold text-[11px] py-1.5 rounded-lg mt-2 flex items-center justify-center gap-1">
+                                <i class="fa-solid fa-check-double text-[10px]"></i> Série Completa
+                            </button>`;
+                        } else if (estado === 'NOVO_EPISODIO') {
+                            acaoBtn = `
+                            <button class="w-full bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-[11px] py-1.5 rounded-lg mt-2 transition flex items-center justify-center gap-1">
+                                <i class="fa-solid fa-sparkles text-[10px]"></i> Baixar Novo Episódio
+                            </button>`;
+                        } else {
+                            acaoBtn = `
+                            <button class="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-[11px] py-1.5 rounded-lg mt-2 transition flex items-center justify-center gap-1">
+                                <i class="fa-solid fa-play text-[9px]"></i> Continuar Série
+                            </button>`;
+                        }
+
                         hC += `
                         <div onclick="abrirDetalhes('${item.tmdb_id}', 'tv')" class="glass-card rounded-2xl overflow-hidden cursor-pointer group relative border border-emerald-500/30">
-                            <span class="absolute top-2 right-2 bg-emerald-500 text-slate-950 font-black text-[10px] px-2 py-0.5 rounded-full shadow-lg">Parou no ${ultEpText}</span>
+                            <div class="absolute top-2 right-2 z-10">${badge}</div>
                             <img src="${poster}" class="w-full h-64 object-cover group-hover:scale-105 transition duration-300">
                             <div class="p-3 bg-slate-950/80">
                                 <h4 class="font-bold text-xs text-white line-clamp-1">${item.nome}</h4>
-                                <button class="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-[11px] py-1.5 rounded-lg mt-2 transition flex items-center justify-center gap-1">
-                                    <i class="fa-solid fa-play text-[9px]"></i> Baixar Próximo
-                                </button>
+                                <p class="text-[10px] text-slate-400 mt-0.5">Último salvo: ${ultEpText} (${item.total_baixados || 0}/${item.total_lancados || '?'})</p>
+                                ${acaoBtn}
                             </div>
                         </div>`;
                     });
@@ -836,15 +1042,22 @@ async def handle_web_app(request):
                 const poster = item.poster_path ? `https://image.tmdb.org/t/p/w500${item.poster_path}` : 'https://via.placeholder.com/300x450?text=Sem+Capa';
                 
                 let badge = '';
-                if(item.status_local === 'COMPLETED') {
-                    badge = '<span class="absolute top-3 right-3 bg-emerald-500 text-slate-950 font-black text-[10px] px-2.5 py-1 rounded-full shadow-lg"><i class="fa-solid fa-check mr-1"></i>BAIXADO</span>';
-                } else if(item.status_local) {
-                    badge = '<span class="absolute top-3 right-3 bg-sky-500 text-slate-950 font-black text-[10px] px-2.5 py-1 rounded-full shadow-lg"><i class="fa-solid fa-clock mr-1"></i>NA FILA</span>';
+                if (tipo === 'tv') {
+                    badge = renderBadgeSerie(item.estado_serie, item.novos_disponiveis || 0);
+                    if (!badge && item.status_local) {
+                        badge = '<span class="bg-sky-500 text-slate-950 font-black text-[10px] px-2.5 py-1 rounded-full shadow-lg"><i class="fa-solid fa-clock mr-1"></i>NA FILA</span>';
+                    }
+                } else {
+                    if(item.status_local === 'COMPLETED') {
+                        badge = '<span class="bg-emerald-500 text-slate-950 font-black text-[10px] px-2.5 py-1 rounded-full shadow-lg"><i class="fa-solid fa-check mr-1"></i>BAIXADO</span>';
+                    } else if(item.status_local) {
+                        badge = '<span class="bg-sky-500 text-slate-950 font-black text-[10px] px-2.5 py-1 rounded-full shadow-lg"><i class="fa-solid fa-clock mr-1"></i>NA FILA</span>';
+                    }
                 }
 
                 html += `
                 <div onclick="abrirDetalhes('${item.id}', '${tipo}')" class="glass-card rounded-2xl overflow-hidden shadow-xl flex flex-col justify-between cursor-pointer relative group">
-                    ${badge}
+                    ${badge ? `<div class="absolute top-3 right-3 z-10">${badge}</div>` : ''}
                     <img src="${poster}" class="w-full h-72 object-cover group-hover:scale-105 transition duration-300">
                     <div class="p-4 flex-1 flex flex-col justify-between bg-slate-950/80">
                         <div>
@@ -872,10 +1085,17 @@ async def handle_web_app(request):
             const poster = media.poster_path ? `https://image.tmdb.org/t/p/w500${media.poster_path}` : 'https://via.placeholder.com/300x450?text=Sem+Capa';
             
             let statusBadge = '';
-            if(media.status_local === 'COMPLETED') {
-                statusBadge = '<span class="bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 px-3 py-1 rounded-full text-xs font-bold"><i class="fa-solid fa-circle-check mr-1"></i>Já no Jellyfin</span>';
-            } else if(media.status_local) {
-                statusBadge = '<span class="bg-sky-500/20 text-sky-400 border border-sky-500/40 px-3 py-1 rounded-full text-xs font-bold"><i class="fa-solid fa-clock mr-1"></i>Em Fila</span>';
+            if (tipo === 'tv') {
+                statusBadge = renderBadgeSerie(media.estado_serie, media.novos_disponiveis || 0);
+                if (media.total_lancados > 0) {
+                    statusBadge += ` <span class="bg-slate-800 text-slate-300 border border-slate-700 px-3 py-1 rounded-full text-xs font-bold">${media.total_baixados || 0}/${media.total_lancados} ep(s)</span>`;
+                }
+            } else {
+                if(media.status_local === 'COMPLETED') {
+                    statusBadge = '<span class="bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 px-3 py-1 rounded-full text-xs font-bold"><i class="fa-solid fa-circle-check mr-1"></i>Já no Jellyfin</span>';
+                } else if(media.status_local) {
+                    statusBadge = '<span class="bg-sky-500/20 text-sky-400 border border-sky-500/40 px-3 py-1 rounded-full text-xs font-bold"><i class="fa-solid fa-clock mr-1"></i>Em Fila</span>';
+                }
             }
 
             document.getElementById('detail-header').innerHTML = `
@@ -934,6 +1154,8 @@ async def handle_web_app(request):
                     statusTag = '<span class="text-xs bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 px-2.5 py-1 rounded-lg font-bold"><i class="fa-solid fa-check mr-1"></i>Já Baixado</span>';
                 } else if(ep.status_local) {
                     statusTag = '<span class="text-xs bg-sky-500/20 text-sky-400 border border-sky-500/30 px-2.5 py-1 rounded-lg font-bold"><i class="fa-solid fa-clock mr-1"></i>Na Fila</span>';
+                } else if(ep.lancado === true) {
+                    statusTag = '<span class="text-xs bg-amber-400/20 text-amber-300 border border-amber-400/40 px-2.5 py-1 rounded-lg font-bold"><i class="fa-solid fa-sparkles mr-1"></i>Novo / Pendente</span>';
                 }
 
                 html += `
@@ -1265,6 +1487,7 @@ async def handle_web_app(request):
 """
     return web.Response(text=html, content_type="text/html")
 
+
 async def iniciar_servidor():
     await client.start(bot_token=Config.TELEGRAM_TOKEN)
     logger.info("🤖 Sessão do Telethon iniciada no servidor HTTP.")
@@ -1272,10 +1495,10 @@ async def iniciar_servidor():
     asyncio.create_task(worker_fila_processamento())
 
     app = web.Application()
-    
+
     app.router.add_route("*", "/stream/{media_id}", handle_stream)
     app.router.add_get("/web", handle_web_app)
-    
+
     app.router.add_get("/api/search", api_search)
     app.router.add_get("/api/details", api_details)
     app.router.add_get("/api/episodes", api_episodes)
@@ -1286,7 +1509,7 @@ async def iniciar_servidor():
     app.router.add_get("/api/queue", api_get_queue)
     app.router.add_post("/api/queue/retry", api_retry_queue)
     app.router.add_post("/api/queue/delete", api_delete_queue)
-    
+
     app.router.add_get("/api/catalog/movies", api_catalog_movies)
     app.router.add_get("/api/catalog/series", api_catalog_series)
     app.router.add_get("/api/series/continue", api_series_continue)
