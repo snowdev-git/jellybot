@@ -27,6 +27,24 @@ from downloader import buscar_fontes_indexadores, processar_e_hospedar_midia
 FILA_PAUSADA = False
 _CACHE_STATUS_SERIES = {}
 _TTL_CACHE_SERIES = 600  # 10 minutos
+_ULTIMA_PREVIA_ADICAO = {
+    "titulo": "",
+    "resumo": "",
+    "quantidade": 0,
+    "itens": [],
+    "ts": 0
+}
+
+
+def _registrar_previa(resumo: str, itens_preview: list):
+    global _ULTIMA_PREVIA_ADICAO
+    _ULTIMA_PREVIA_ADICAO = {
+        "titulo": "Prévia da Última Adição / Importação",
+        "resumo": resumo,
+        "quantidade": len(itens_preview),
+        "itens": itens_preview[:8],
+        "ts": int(time.time())
+    }
 
 
 def e_fonte_dublada(qualidade_str: str) -> bool:
@@ -172,7 +190,6 @@ async def worker_fila_processamento():
 
                     logger.info(f"▶️ [FILA] A iniciar processamento do item: {titulo}")
 
-                    # Se a fonte precisa de busca na hora (evita expiração de links)
                     if url_fonte == "AUTO_SEARCH_DUBLADO" or not url_fonte:
                         atualizar_status_fila(item_id, 'PROCESSING', '🔍 Buscando fonte DUBLADA atualizada...')
 
@@ -447,7 +464,6 @@ async def api_sources(request):
         else:
             opcoes = await buscar_fontes_indexadores("series", imdb_id, int(season), int(episode))
 
-        # Reordena para priorizar DUBLADO no topo
         dublados = [opt for opt in opcoes if e_fonte_dublada(opt.get('qualidade', ''))]
         outros = [opt for opt in opcoes if opt not in dublados]
 
@@ -483,6 +499,11 @@ async def api_add_queue(request):
     if tipo == "series" and tmdb_info.get("id"):
         _CACHE_STATUS_SERIES.pop(str(tmdb_info.get("id")), None)
 
+    _registrar_previa(
+        f"Adicionado manualmente: {titulo}",
+        [{"titulo": titulo, "qualidade": qualidade, "status": "PENDING"}]
+    )
+
     msg_add = f"📥 **[Web UI] Novo Item Adicionado à Fila:**\n🎬 `{titulo}`\n🎧 Qualidade: `{qualidade}`"
     await notificar_telegram_admin(msg_add)
 
@@ -507,6 +528,7 @@ async def api_import_links(request):
         ignorados_duplicados = 0
         ignorados_invalidos = 0
         series_afetadas = set()
+        preview_itens = []
 
         for item in itens:
             if not isinstance(item, dict):
@@ -572,6 +594,7 @@ async def api_import_links(request):
                 tmdb_info=tmdb_info
             )
             adicionados += 1
+            preview_itens.append({"titulo": titulo, "qualidade": qualidade, "status": "PENDING"})
             if tipo == "series" and tmdb_id and tmdb_id != "0":
                 series_afetadas.add(str(tmdb_id))
 
@@ -579,6 +602,10 @@ async def api_import_links(request):
             _CACHE_STATUS_SERIES.pop(sid, None)
 
         if adicionados > 0:
+            _registrar_previa(
+                f"Importados {adicionados} item(ns) para a fila ({ignorados_duplicados} duplicado(s))",
+                preview_itens
+            )
             msg_notif = (
                 f"📥 **[JellyBot Web] Importação de Links Concluída!**\n\n"
                 f"✅ **Adicionados à fila:** `{adicionados}`\n"
@@ -622,6 +649,7 @@ async def api_add_season_queue(request):
         adicionados = 0
         ja_existentes = 0
         nao_lancados = 0
+        preview_itens = []
 
         nome_limpo = re.sub(r'[\\/*?:"<>|]', "", str(res_tv.get("name", "Serie"))).strip()
         ano = str(res_tv.get("first_air_date", "0000"))[:4]
@@ -648,10 +676,17 @@ async def api_add_season_queue(request):
                 "DUBLADO (Busca Automática)", "AUTO_SEARCH_DUBLADO", tmdb_info_ep
             )
             adicionados += 1
+            preview_itens.append({"titulo": titulo, "qualidade": "DUBLADO (Busca Automática)", "status": "PENDING"})
 
         _CACHE_STATUS_SERIES.pop(str(tmdb_id), None)
 
         nome_serie = res_tv.get('name', 'Série')
+        if adicionados > 0:
+            _registrar_previa(
+                f"{nome_serie} — Temporada {season_num}: {adicionados} episódio(s) na fila",
+                preview_itens
+            )
+
         msg_notif = (
             f"⚡ **[JellyBot Web] Temporada {season_num} adicionada à fila!**\n\n"
             f"📺 **Série:** `{nome_serie}`\n"
@@ -688,7 +723,12 @@ async def api_toggle_queue_pause(request):
 async def api_get_queue(request):
     fila = listar_fila()
     salvos = listar_midias()
-    return web.json_response({"fila": fila, "salvos": salvos, "fila_pausada": FILA_PAUSADA})
+    return web.json_response({
+        "fila": fila,
+        "salvos": salvos,
+        "fila_pausada": FILA_PAUSADA,
+        "ultima_previa": _ULTIMA_PREVIA_ADICAO
+    })
 
 
 async def api_retry_queue(request):
@@ -785,7 +825,6 @@ async def api_series_continue(request):
             info.update(estado_info)
             resultado.append(info)
 
-    # Prioriza séries com NOVO_EPISODIO no topo, depois PARCIAL, e por último COMPLETA
     prioridade = {"NOVO_EPISODIO": 0, "PARCIAL": 1, "COMPLETA": 2, "NAO_BAIXADA": 3}
     resultado.sort(key=lambda x: prioridade.get(x.get("estado_serie"), 4))
 
@@ -896,8 +935,9 @@ async def handle_web_app(request):
                 
                 <div class="flex flex-wrap bg-slate-900 p-1.5 rounded-2xl border border-slate-800 gap-1 text-xs font-bold w-full lg:w-auto justify-center">
                     <button onclick="filtrarFila('active')" id="q-filter-active" class="px-4 py-2 rounded-xl transition bg-sky-600 text-white">⏳ Em Fila</button>
-                    <button onclick="filtrarFila('failed')" id="q-filter-failed" class="px-4 py-2 rounded-xl transition text-slate-400 hover:text-white">❌ Erros</button>
                     <button onclick="filtrarFila('completed')" id="q-filter-completed" class="px-4 py-2 rounded-xl transition text-slate-400 hover:text-white">✅ Concluídos</button>
+                    <button onclick="filtrarFila('failed')" id="q-filter-failed" class="px-4 py-2 rounded-xl transition text-slate-400 hover:text-white">❌ Erros</button>
+                    <button onclick="filtrarFila('grouped')" id="q-filter-grouped" class="px-4 py-2 rounded-xl transition text-slate-400 hover:text-white">📂 Por Título</button>
                 </div>
 
                 <div class="flex flex-wrap items-center gap-2 w-full lg:w-auto justify-center lg:justify-end">
@@ -909,6 +949,9 @@ async def handle_web_app(request):
                     </button>
                 </div>
             </div>
+
+            <div id="preview-panel" class="grid grid-cols-1 lg:grid-cols-2 gap-4"></div>
+
             <div id="queue-list" class="space-y-4"></div>
         </div>
 
@@ -952,6 +995,25 @@ async def handle_web_app(request):
         </div>
     </div>
 
+    <div id="video-preview-modal" class="hidden fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4">
+        <div class="glass p-6 rounded-3xl max-w-3xl w-full border border-sky-500/30 space-y-4">
+            <div class="flex justify-between items-center border-b border-slate-700/60 pb-3">
+                <div>
+                    <h3 id="preview-video-title" class="text-lg font-extrabold text-white"></h3>
+                    <p id="preview-video-meta" class="text-xs text-sky-400 font-bold mt-0.5"></p>
+                </div>
+                <button onclick="fecharPreviewVideo()" class="text-slate-400 hover:text-white text-2xl font-bold">&times;</button>
+            </div>
+            <video id="preview-video-player" controls preload="metadata" class="w-full max-h-[65vh] rounded-2xl bg-black border border-slate-800"></video>
+            <div class="flex flex-wrap justify-between items-center gap-2 text-xs text-slate-400">
+                <span id="preview-stream-url" class="font-mono truncate max-w-md"></span>
+                <button onclick="copiarLinkPreview()" class="bg-slate-800 hover:bg-slate-700 text-sky-400 font-bold px-3.5 py-2 rounded-xl border border-slate-700 transition">
+                    <i class="fa-solid fa-copy mr-1"></i>Copiar Link de Stream
+                </button>
+            </div>
+        </div>
+    </div>
+
     <div id="toast-container" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2 pointer-events-none"></div>
 
     <script>
@@ -962,6 +1024,49 @@ async def handle_web_app(request):
         let lastQueueState = {};
         let filtroBibliotecaAtual = 'all';
         let filtroFilaAtual = 'active';
+        let urlStreamAtualPreview = '';
+        const LIMITE_FILA_TELA = 20;
+        const LIMITE_BIBLIOTECA_TELA = 36;
+
+        function escaparJs(str) {
+            return String(str || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '&quot;');
+        }
+
+        function abrirPreviewVideo(mediaId, titulo, qualidade) {
+            if (!mediaId) {
+                return showToast('Media ID não encontrado para prévia.', 'warning');
+            }
+            const streamUrl = `${window.location.origin}/stream/${encodeURIComponent(mediaId)}`;
+            urlStreamAtualPreview = streamUrl;
+
+            document.getElementById('preview-video-title').innerText = titulo || 'Prévia da Mídia';
+            document.getElementById('preview-video-meta').innerText = qualidade || 'Stream do Telegram Storage';
+            document.getElementById('preview-stream-url').innerText = streamUrl;
+
+            const player = document.getElementById('preview-video-player');
+            player.src = streamUrl;
+            document.getElementById('video-preview-modal').classList.remove('hidden');
+            player.play().catch(() => {});
+        }
+
+        function fecharPreviewVideo() {
+            const player = document.getElementById('preview-video-player');
+            if (player) {
+                player.pause();
+                player.removeAttribute('src');
+                player.load();
+            }
+            document.getElementById('video-preview-modal').classList.add('hidden');
+        }
+
+        function copiarLinkPreview() {
+            if (!urlStreamAtualPreview) return;
+            navigator.clipboard?.writeText(urlStreamAtualPreview).then(() => {
+                showToast('Link de stream copiado!', 'success');
+            }).catch(() => {
+                showToast('Não foi possível copiar automaticamente.', 'warning');
+            });
+        }
 
         function renderBadgeSerie(estado, novosDisponiveis = 0) {
             if (estado === 'COMPLETA') {
@@ -1315,7 +1420,7 @@ async def handle_web_app(request):
                         ${statusTag}
                     </div>
                     <p class="text-xs text-slate-400 line-clamp-2">${ep.overview || 'Sem descrição.'}</p>
-                    <button onclick="abrirModalFontesEp(${seasonNum}, ${ep.episode_number}, '${ep.name.replace(/'/g,"")}')" class="w-full bg-slate-800 hover:bg-sky-600 text-xs font-bold py-2 rounded-xl transition text-slate-200 border border-slate-700/60"><i class="fa-solid fa-magnifying-glass mr-1"></i>Opções de Download</button>
+                    <button onclick="abrirModalFontesEp(${seasonNum}, ${ep.episode_number}, '${escaparJs(ep.name)}')" class="w-full bg-slate-800 hover:bg-sky-600 text-xs font-bold py-2 rounded-xl transition text-slate-200 border border-slate-700/60"><i class="fa-solid fa-magnifying-glass mr-1"></i>Opções de Download</button>
                 </div>`;
             });
 
@@ -1358,7 +1463,7 @@ async def handle_web_app(request):
         async function abrirModalFontesEp(season, ep, epName) {
             currentSelectedEp = { season, ep, epName };
             document.getElementById('ep-sources-modal').classList.remove('hidden');
-            document.getElementById('ep-sources-title').innerText = `Opções para: S${String(season).padStart(2,'0')}E${String(ep).padStart(2,'0')} —${epName}`;
+            document.getElementById('ep-sources-title').innerText = `Opções para: S${String(season).padStart(2,'0')}E${String(ep).padStart(2,'0')} — ${epName}`;
             document.getElementById('ep-sources-list').innerHTML = '<div class="text-center py-6 text-sky-400 font-bold"><i class="fa-solid fa-spinner fa-spin mr-2"></i>Pesquisando fontes...</div>';
 
             const data = await fetch(`/api/sources?tmdb_id=${currentDetailMedia.tmdbId}&tipo=tv&season=${season}&episode=${ep}`).then(r => r.json());
@@ -1372,7 +1477,7 @@ async def handle_web_app(request):
                         <span class="text-xs font-black text-sky-400">[${opt.indexador}]</span>
                         <span class="text-xs font-bold text-white ml-2">${opt.qualidade}</span>${dubloTag}
                     </div>
-                    <button onclick="adicionarEpAFila('${opt.url}', '${opt.qualidade.replace(/'/g,"")}')" class="bg-emerald-600 hover:bg-emerald-500 text-xs font-bold px-4 py-2 rounded-xl transition shadow-lg shadow-emerald-600/20"><i class="fa-solid fa-plus mr-1"></i>Adicionar</button>
+                    <button onclick="adicionarEpAFila('${escaparJs(opt.url)}', '${escaparJs(opt.qualidade)}')" class="bg-emerald-600 hover:bg-emerald-500 text-xs font-bold px-4 py-2 rounded-xl transition shadow-lg shadow-emerald-600/20"><i class="fa-solid fa-plus mr-1"></i>Adicionar</button>
                 </div>`;
             });
 
@@ -1439,7 +1544,7 @@ async def handle_web_app(request):
                         <span class="text-xs font-black text-sky-400">[${opt.indexador}]</span>
                         <span class="text-sm font-bold text-white ml-2">${opt.qualidade}</span>${dubloTag}
                     </div>
-                    <button onclick="adicionarFilmeAFila('${opt.url}', '${opt.qualidade.replace(/'/g,"")}')" class="bg-emerald-600 hover:bg-emerald-500 text-xs font-bold px-5 py-2.5 rounded-xl transition shadow-lg shadow-emerald-600/20"><i class="fa-solid fa-plus mr-1"></i>Adicionar à Fila</button>
+                    <button onclick="adicionarFilmeAFila('${escaparJs(opt.url)}', '${escaparJs(opt.qualidade)}')" class="bg-emerald-600 hover:bg-emerald-500 text-xs font-bold px-5 py-2.5 rounded-xl transition shadow-lg shadow-emerald-600/20"><i class="fa-solid fa-plus mr-1"></i>Adicionar à Fila</button>
                 </div>`;
             });
 
@@ -1481,7 +1586,7 @@ async def handle_web_app(request):
 
         function filtrarFila(categoria) {
             filtroFilaAtual = categoria;
-            ['active', 'failed', 'completed'].forEach(cat => {
+            ['active', 'completed', 'failed', 'grouped'].forEach(cat => {
                 const btn = document.getElementById('q-filter-' + cat);
                 if (btn) {
                     btn.className = cat === categoria
@@ -1490,6 +1595,96 @@ async def handle_web_app(request):
                 }
             });
             atualizarFilaEBiblioteca();
+        }
+
+        function extrairGrupoTitulo(titulo) {
+            const limpo = String(titulo || '').replace(/\s+S\d{1,2}E\d{1,3}.*$/i, '').trim();
+            return limpo || 'Outros';
+        }
+
+        function renderPreviaPanel(filaCompleta, ultimaPrevia) {
+            const panelEl = document.getElementById('preview-panel');
+            if (!panelEl) return;
+
+            const ativos = (filaCompleta || []).filter(i => i.status === 'PROCESSING');
+            let ativoHtml = '';
+            if (ativos.length > 0) {
+                const atual = ativos[0];
+                const prog = (atual.progresso_texto || 'Processando...').replace(/\\n/g, '<br>').replace(/`/g, '');
+                ativoHtml = `
+                <div class="glass p-4 rounded-2xl border border-sky-500/40 space-y-2">
+                    <div class="flex items-center justify-between">
+                        <span class="text-xs font-black uppercase tracking-wider text-sky-400"><i class="fa-solid fa-satellite-dish mr-1.5 animate-pulse"></i>Baixando Agora</span>
+                        <span class="text-xs font-bold text-slate-400">${ativos.length} ativo(s)</span>
+                    </div>
+                    <p class="font-extrabold text-white text-sm">${atual.titulo}</p>
+                    <p class="text-xs text-slate-300 font-mono bg-slate-950/80 p-2.5 rounded-xl border border-slate-800">${prog}</p>
+                </div>`;
+            } else {
+                const pendentesQtd = (filaCompleta || []).filter(i => i.status === 'PENDING').length;
+                ativoHtml = `
+                <div class="glass p-4 rounded-2xl border border-slate-800 space-y-2">
+                    <div class="flex items-center justify-between">
+                        <span class="text-xs font-black uppercase tracking-wider text-slate-400"><i class="fa-solid fa-hourglass-half mr-1.5"></i>Estado do Processamento</span>
+                        <span class="text-xs font-bold text-sky-400">${pendentesQtd} pendente(s)</span>
+                    </div>
+                    <p class="font-bold text-slate-200 text-sm">${pendentesQtd > 0 ? 'Aguardando próximo item da fila...' : 'Nenhum download em execução no momento.'}</p>
+                    <p class="text-xs text-slate-400">Assim que um item iniciar, o progresso aparece aqui em tempo real.</p>
+                </div>`;
+            }
+
+            let addHtml = '';
+            if (ultimaPrevia && ultimaPrevia.quantidade > 0) {
+                const listaChip = (ultimaPrevia.itens || []).slice(0, 5).map(it =>
+                    `<span class="inline-block bg-slate-900 border border-slate-700 text-slate-200 text-[11px] font-bold px-2.5 py-1 rounded-lg">${it.titulo}</span>`
+                ).join(' ');
+                addHtml = `
+                <div class="glass p-4 rounded-2xl border border-emerald-500/30 space-y-2">
+                    <div class="flex items-center justify-between">
+                        <span class="text-xs font-black uppercase tracking-wider text-emerald-400"><i class="fa-solid fa-eye mr-1.5"></i>Prévia Recente</span>
+                        <span class="text-xs font-bold text-emerald-300">${ultimaPrevia.quantidade} item(ns)</span>
+                    </div>
+                    <p class="font-bold text-white text-sm">${ultimaPrevia.resumo}</p>
+                    <div class="flex flex-wrap gap-1.5 pt-1">${listaChip}</div>
+                </div>`;
+            }
+
+            panelEl.innerHTML = ativoHtml + addHtml;
+        }
+
+        function renderCardFila(item) {
+            let badgeItem = 'bg-slate-800 text-slate-300';
+            let ico = 'fa-clock';
+            if(item.status === 'PROCESSING') { badgeItem = 'bg-blue-600/30 border border-blue-500/50 text-blue-400 animate-pulse'; ico = 'fa-spinner fa-spin'; }
+            if(item.status === 'COMPLETED') { badgeItem = 'bg-emerald-500/20 border border-emerald-500/40 text-emerald-400'; ico = 'fa-circle-check'; }
+            if(item.status === 'FAILED') { badgeItem = 'bg-rose-500/20 border border-rose-500/40 text-rose-400'; ico = 'fa-triangle-exclamation'; }
+
+            let progText = (item.progresso_texto || '').replace(/\\n/g, '<br>').replace(/`/g, '');
+            const btnPreview = (item.status === 'COMPLETED' && item.media_id)
+                ? `<button onclick="abrirPreviewVideo('${escaparJs(item.media_id)}', '${escaparJs(item.titulo)}', '${escaparJs(item.qualidade)}')" class="bg-sky-600 hover:bg-sky-500 text-xs font-bold px-3 py-1.5 rounded-xl transition text-white shadow-md shadow-sky-600/20"><i class="fa-solid fa-play mr-1"></i>Prévia</button>`
+                : '';
+
+            return `
+            <div class="glass p-5 rounded-2xl flex flex-col justify-between gap-3 border border-slate-700/50">
+                <div class="flex justify-between items-start gap-2">
+                    <div>
+                        <div class="flex flex-wrap items-center gap-2">
+                            <span class="font-extrabold text-white text-base">${item.titulo}</span>
+                            <span class="text-xs px-3 py-1 rounded-full ${badgeItem} font-bold flex items-center gap-1"><i class="fa-solid ${ico}"></i>${item.status}</span>
+                        </div>
+                        <p class="text-xs text-sky-400 font-bold mt-1">${item.qualidade}</p>
+                    </div>
+                    <div class="flex flex-wrap gap-2">
+                        ${btnPreview}
+                        ${item.status === 'FAILED' ? `<button onclick="retryFila('${item.id}')" class="bg-amber-600 hover:bg-amber-500 text-xs font-bold px-3 py-1.5 rounded-xl transition shadow-md shadow-amber-600/20"><i class="fa-solid fa-rotate-right mr-1"></i>Tentar Novamente</button>` : ''}
+                        <button onclick="deletarFila('${item.id}')" class="bg-slate-800 hover:bg-rose-900 text-xs text-slate-400 hover:text-rose-200 px-3 py-1.5 rounded-xl border border-slate-700/60 transition"><i class="fa-solid fa-trash"></i></button>
+                    </div>
+                </div>
+                <div class="bg-slate-950/80 p-3 rounded-xl border border-slate-800/80">
+                    <p class="text-xs text-slate-300 font-mono leading-relaxed">${progText}</p>
+                </div>
+                ${item.erro_msg ? `<p class="text-xs text-rose-400 bg-rose-950/60 p-3 rounded-xl border border-rose-900/50">${item.erro_msg}</p>` : ''}
+            </div>`;
         }
 
         async function atualizarFilaEBiblioteca() {
@@ -1511,58 +1706,58 @@ async def handle_web_app(request):
                 btnPause.innerHTML = '<i class="fa-solid fa-pause"></i> Pausar Fila';
             }
 
-            let filaFiltrada = (data.fila || []);
-            if (filtroFilaAtual === 'active') {
-                filaFiltrada = filaFiltrada.filter(item => item.status === 'PENDING' || item.status === 'PROCESSING');
-            } else if (filtroFilaAtual === 'failed') {
-                filaFiltrada = filaFiltrada.filter(item => item.status === 'FAILED');
-            } else if (filtroFilaAtual === 'completed') {
-                filaFiltrada = filaFiltrada.filter(item => item.status === 'COMPLETED');
-            }
-
-            const itensExibicao = filaFiltrada.slice(0, 20);
+            const filaTotal = data.fila || [];
+            renderPreviaPanel(filaTotal, data.ultima_previa);
 
             let qHtml = '';
-            itensExibicao.forEach(item => {
-                let badgeItem = 'bg-slate-800 text-slate-300';
-                let ico = 'fa-clock';
-                if(item.status === 'PROCESSING') { badgeItem = 'bg-blue-600/30 border border-blue-500/50 text-blue-400 animate-pulse'; ico = 'fa-spinner fa-spin'; }
-                if(item.status === 'COMPLETED') { badgeItem = 'bg-emerald-500/20 border border-emerald-500/40 text-emerald-400'; ico = 'fa-circle-check'; }
-                if(item.status === 'FAILED') { badgeItem = 'bg-rose-500/20 border border-rose-500/40 text-rose-400'; ico = 'fa-triangle-exclamation'; }
-
-                let progText = (item.progresso_texto || '').replace(/\\n/g, '<br>').replace(/`/g, '');
-
-                qHtml += `
-                <div class="glass p-5 rounded-2xl flex flex-col justify-between gap-3 border border-slate-700/50">
-                    <div class="flex justify-between items-start">
-                        <div>
-                            <div class="flex items-center space-x-2">
-                                <span class="font-extrabold text-white text-base">${item.titulo}</span>
-                                <span class="text-xs px-3 py-1 rounded-full ${badgeItem} font-bold flex items-center gap-1"><i class="fa-solid ${ico}"></i>${item.status}</span>
-                            </div>
-                            <p class="text-xs text-sky-400 font-bold mt-1">${item.qualidade}</p>
-                        </div>
-                        <div class="flex space-x-2">
-                            ${item.status === 'FAILED' ? `<button onclick="retryFila('${item.id}')" class="bg-amber-600 hover:bg-amber-500 text-xs font-bold px-3 py-1.5 rounded-xl transition shadow-md shadow-amber-600/20"><i class="fa-solid fa-rotate-right mr-1"></i>Tentar Novamente</button>` : ''}
-                            <button onclick="deletarFila('${item.id}')" class="bg-slate-800 hover:bg-rose-900 text-xs text-slate-400 hover:text-rose-200 px-3 py-1.5 rounded-xl border border-slate-700/60 transition"><i class="fa-solid fa-trash"></i></button>
-                        </div>
-                    </div>
-                    <div class="bg-slate-950/80 p-3 rounded-xl border border-slate-800/80">
-                        <p class="text-xs text-slate-300 font-mono leading-relaxed">${progText}</p>
-                    </div>
-                    ${item.erro_msg ? `<p class="text-xs text-rose-400 bg-rose-950/60 p-3 rounded-xl border border-rose-900/50">${item.erro_msg}</p>` : ''}
-                </div>`;
-            });
-
             const queueListEl = document.getElementById('queue-list');
-            if(queueListEl) {
-                if (itensExibicao.length === 0) {
-                    let msgVazio = 'Nenhum item pendente na fila.';
-                    if (filtroFilaAtual === 'failed') msgVazio = '🎉 Nenhuma falha registrada!';
-                    if (filtroFilaAtual === 'completed') msgVazio = 'Nenhum item concluído na visualização recente.';
-                    queueListEl.innerHTML = `<p class="text-slate-400 text-sm py-8 text-center font-semibold">${msgVazio}</p>`;
-                } else {
-                    queueListEl.innerHTML = qHtml;
+
+            if (filtroFilaAtual === 'grouped') {
+                const grupos = {};
+                filaTotal.slice(0, 60).forEach(item => {
+                    const chave = extrairGrupoTitulo(item.titulo);
+                    if (!grupos[chave]) grupos[chave] = [];
+                    grupos[chave].push(item);
+                });
+                const nomesGrupos = Object.keys(grupos).slice(0, 12);
+                nomesGrupos.forEach(grupo => {
+                    const itensGrupo = grupos[grupo];
+                    qHtml += `
+                    <div class="glass p-4 rounded-2xl border border-slate-700/60 space-y-3">
+                        <div class="flex items-center justify-between border-b border-slate-800 pb-2">
+                            <h3 class="font-extrabold text-sky-400 text-sm"><i class="fa-solid fa-folder-open mr-2"></i>${grupo}</h3>
+                            <span class="text-xs font-bold text-slate-400">${itensGrupo.length} item(ns)</span>
+                        </div>
+                        <div class="space-y-2.5">
+                            ${itensGrupo.slice(0, 6).map(renderCardFila).join('')}
+                        </div>
+                    </div>`;
+                });
+                if (queueListEl) {
+                    queueListEl.innerHTML = qHtml || '<p class="text-slate-400 text-sm py-8 text-center font-semibold">Nenhum item agrupado na fila.</p>';
+                }
+            } else {
+                let filaFiltrada = filaTotal;
+                if (filtroFilaAtual === 'active') {
+                    filaFiltrada = filaFiltrada.filter(item => item.status === 'PENDING' || item.status === 'PROCESSING');
+                } else if (filtroFilaAtual === 'failed') {
+                    filaFiltrada = filaFiltrada.filter(item => item.status === 'FAILED');
+                } else if (filtroFilaAtual === 'completed') {
+                    filaFiltrada = filaFiltrada.filter(item => item.status === 'COMPLETED');
+                }
+
+                const itensExibicao = filaFiltrada.slice(0, LIMITE_FILA_TELA);
+                qHtml = itensExibicao.map(renderCardFila).join('');
+
+                if(queueListEl) {
+                    if (itensExibicao.length === 0) {
+                        let msgVazio = 'Nenhum item pendente na fila.';
+                        if (filtroFilaAtual === 'failed') msgVazio = '🎉 Nenhuma falha registrada!';
+                        if (filtroFilaAtual === 'completed') msgVazio = 'Nenhum item concluído na visualização recente.';
+                        queueListEl.innerHTML = `<p class="text-slate-400 text-sm py-8 text-center font-semibold">${msgVazio}</p>`;
+                    } else {
+                        queueListEl.innerHTML = qHtml;
+                    }
                 }
             }
 
@@ -1570,6 +1765,7 @@ async def handle_web_app(request):
             if (filtroBibliotecaAtual !== 'all') {
                 salvos = salvos.filter(m => m.tipo === filtroBibliotecaAtual);
             }
+            salvos = salvos.slice(0, LIMITE_BIBLIOTECA_TELA);
 
             let lHtml = '';
             salvos.forEach(m => {
@@ -1578,20 +1774,25 @@ async def handle_web_app(request):
                 if (m.tipo === 'series') { icone = 'fa-tv text-indigo-400'; tagTipo = 'SÉRIE'; }
 
                 lHtml += `
-                <div class="glass p-4 rounded-2xl flex justify-between items-center border border-slate-800 hover:border-slate-700 transition">
-                    <div class="flex items-center gap-3.5">
-                        <div class="w-10 h-10 rounded-xl bg-slate-900 border border-slate-700/60 flex items-center justify-center text-lg">
+                <div class="glass p-4 rounded-2xl flex justify-between items-center border border-slate-800 hover:border-slate-700 transition gap-2">
+                    <div class="flex items-center gap-3.5 min-w-0">
+                        <div class="w-10 h-10 rounded-xl bg-slate-900 border border-slate-700/60 flex items-center justify-center text-lg shrink-0">
                             <i class="fa-solid ${icone}"></i>
                         </div>
-                        <div>
+                        <div class="min-w-0">
                             <span class="text-[10px] font-black tracking-wider text-slate-400">${tagTipo}</span>
-                            <h4 class="font-bold text-white text-sm line-clamp-1">${m.titulo} ${m.ano && m.ano !== 'N/A' ? `(${m.ano})` : ''}</h4>
-                            <p class="text-xs text-sky-400 font-semibold mt-0.5">${m.qualidade || 'Ativo'}</p>
+                            <h4 class="font-bold text-white text-sm truncate">${m.titulo} ${m.ano && m.ano !== 'N/A' && m.ano !== '0000' ? `(${m.ano})` : ''}</h4>
+                            <p class="text-xs text-sky-400 font-semibold mt-0.5 truncate">${m.qualidade || 'Ativo'}</p>
                         </div>
                     </div>
-                    <button onclick="deletarMidia('${m.media_id}')" title="Apagar da biblioteca" class="text-slate-500 hover:text-rose-400 p-2.5 transition text-base rounded-xl hover:bg-rose-950/30">
-                        <i class="fa-solid fa-trash"></i>
-                    </button>
+                    <div class="flex items-center gap-1 shrink-0">
+                        <button onclick="abrirPreviewVideo('${escaparJs(m.media_id)}', '${escaparJs(m.titulo)}', '${escaparJs(m.qualidade)}')" title="Assistir prévia" class="text-sky-400 hover:text-sky-300 p-2.5 transition text-base rounded-xl hover:bg-sky-950/30">
+                            <i class="fa-solid fa-play"></i>
+                        </button>
+                        <button onclick="deletarMidia('${escaparJs(m.media_id)}')" title="Apagar da biblioteca" class="text-slate-500 hover:text-rose-400 p-2.5 transition text-base rounded-xl hover:bg-rose-950/30">
+                            <i class="fa-solid fa-trash"></i>
+                        </button>
+                    </div>
                 </div>`;
             });
 
@@ -1621,13 +1822,13 @@ async def handle_web_app(request):
             monitorarNotificacoesFila();
         });
 
-        setInterval(monitorarNotificacoesFila, 3000);
+        setInterval(monitorarNotificacoesFila, 4000);
 
         setInterval(() => {
             if(!document.getElementById('sec-queue').classList.contains('hidden') || !document.getElementById('sec-library').classList.contains('hidden')) {
                 atualizarFilaEBiblioteca();
             }
-        }, 2000);
+        }, 3000);
     </script>
 </body>
 </html>
