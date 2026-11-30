@@ -3,6 +3,7 @@ import re
 import time
 import math
 import asyncio
+import requests
 import aiohttp
 from telethon import helpers
 from telethon.tl.functions.upload import SaveBigFilePartRequest
@@ -21,7 +22,7 @@ VIDEO_MAGIC_BYTES = [
 ]
 
 HEADERS_BROWSER = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
     "Accept": "*/*",
     "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
     "Connection": "keep-alive"
@@ -29,7 +30,6 @@ HEADERS_BROWSER = {
 
 
 def normalizar_url_base_addon(url_base: str) -> str:
-    """Remove /manifest.json e barras extras do final da URL do addon."""
     u = str(url_base or "").strip()
     if u.endswith("/manifest.json"):
         u = u[:-len("/manifest.json")]
@@ -101,17 +101,13 @@ async def resolver_url_direta_async(url_original: str, headers_extra: dict = Non
     headers = montar_headers_stream(headers_extra)
 
     try:
-        timeout = aiohttp.ClientTimeout(total=20, connect=10)
+        timeout = aiohttp.ClientTimeout(total=15, connect=8)
         async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
             async with session.get(url_original, allow_redirects=False) as r_redir:
                 if r_redir.status in (301, 302, 303, 307, 308) and r_redir.headers.get("Location"):
                     destino = r_redir.headers["Location"]
                     logger.info(f"↪️ Redirect resolvido ({r_redir.status}): {destino}")
                     return destino
-
-            async with session.get(url_original, allow_redirects=True) as r:
-                if r.status in (200, 206):
-                    return str(r.url)
     except Exception as e:
         logger.warning(f"⚠️ Resolução de URL padrão mantida: {e}")
 
@@ -119,7 +115,6 @@ async def resolver_url_direta_async(url_original: str, headers_extra: dict = Non
 
 
 def ordenar_fontes(resultados: list) -> list:
-    """Prioriza FrostStream e o servidor Azure no topo dos resultados."""
     def calcular_peso(fonte: dict) -> int:
         score = 0
         idx = str(fonte.get("indexador", "") or "").lower()
@@ -215,6 +210,33 @@ async def buscar_fontes_indexadores(tipo: str, imdb_id: str, season: int = None,
             resultados.extend(lista_fonte)
 
     return ordenar_fontes(resultados)
+
+
+async def _tentar_fonte_alternativa_vps(url_atual: str, tipo: str, tmdb_info: dict):
+    tmdb_id = tmdb_info.get("id")
+    if not tmdb_id or not Config.TMDB_API_KEY:
+        return None, None
+
+    rota_tmdb = "movie" if tipo == "movie" else "tv"
+    url_tmdb = f"https://api.themoviedb.org/3/{rota_tmdb}/{tmdb_id}?api_key={Config.TMDB_API_KEY}&language=pt-BR&append_to_response=external_ids"
+    try:
+        resp = requests.get(url_tmdb, timeout=8).json()
+        imdb_id = (resp.get("external_ids") or {}).get("imdb_id") or resp.get("imdb_id")
+    except Exception:
+        imdb_id = None
+
+    if not imdb_id:
+        return None, None
+
+    season = int(tmdb_info.get("season_number", 1)) if tipo != "movie" else None
+    episode = int(tmdb_info.get("episode_number", 1)) if tipo != "movie" else None
+
+    fontes = await buscar_fontes_indexadores(tipo, imdb_id, season, episode)
+    for f in fontes:
+        nova_url = f.get("url")
+        if nova_url and nova_url != url_atual:
+            return nova_url, f.get("headers")
+    return None, None
 
 
 async def atualizar_jellyfin_async():
@@ -338,7 +360,22 @@ async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict,
         try:
             timeout_cfg = aiohttp.ClientTimeout(total=None, connect=30, sock_read=30)
             async with aiohttp.ClientSession(headers=headers_download, timeout=timeout_cfg) as session:
-                async with session.get(url_final, allow_redirects=True) as r:
+                resp_ctx = session.get(url_final, allow_redirects=True)
+                r = await resp_ctx.__aenter__()
+
+                if r.status == 403:
+                    await resp_ctx.__aexit__(None, None, None)
+                    logger.warning(f"⚠️ HTTP 403 no link de origem para {nome_base}. Tentando resolver fonte nova direto na VPS...")
+                    alt_url, alt_headers = await _tentar_fonte_alternativa_vps(url_final, tipo, tmdb_info or {})
+                    if alt_url:
+                        url_final = await resolver_url_direta_async(alt_url, headers_extra=alt_headers)
+                        headers_download = montar_headers_stream(alt_headers)
+                        await session.close()
+                        session = aiohttp.ClientSession(headers=headers_download, timeout=timeout_cfg)
+                        resp_ctx = session.get(url_final, allow_redirects=True)
+                        r = await resp_ctx.__aenter__()
+
+                try:
                     if r.status not in (200, 206):
                         raise ValueError(f"O servidor da fonte retornou HTTP {r.status}.")
 
@@ -387,6 +424,9 @@ async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict,
                                         logger.info(f"[{nome_base}] ⬇️ Download: {dl_mb:.1f} MB baixados - {speed:.2f} MB/s")
 
                                     last_dl_log_time = now
+                finally:
+                    await resp_ctx.__aexit__(None, None, None)
+                    await session.close()
 
         except Exception as err:
             raise ValueError(f"Falha na conexão de download assíncrono: {err}")
