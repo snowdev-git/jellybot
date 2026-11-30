@@ -32,10 +32,6 @@ HEADERS_BROWSER = {
 
 
 def normalizar_url_nextcloud(url: str) -> str:
-    """
-    Converte links de compartilhamento público do Nextcloud/OwnCloud em URL de download direto.
-    Ex: https://163.176.54.117:10443/s/TOKEN -> https://163.176.54.117:10443/s/TOKEN/download
-    """
     u = str(url or "").strip()
     if not u.startswith(("http://", "https://")):
         return u
@@ -320,10 +316,10 @@ async def dividir_arquivo_binario_async(caminho_arquivo: str, tamanho_max_bytes:
     return partes_criadas
 
 
-async def upload_paralelo_telegram(caminho_arquivo: str, progress_callback=None, max_workers: int = 4):
+async def upload_paralelo_telegram(caminho_arquivo: str, progress_callback=None, max_workers: int = 6):
     try:
         tamanho_total = os.path.getsize(caminho_arquivo)
-        tamanho_parte = 512 * 1024
+        tamanho_parte = 1024 * 1024
         total_partes = math.ceil(tamanho_total / tamanho_parte)
         file_id = helpers.generate_random_long()
 
@@ -533,7 +529,7 @@ async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict,
             handle_arquivo = await upload_paralelo_telegram(
                 arq_parte,
                 progress_callback=upload_progress,
-                max_workers=4
+                max_workers=6
             )
             msg = await client.send_file(
                 Config.CANAL_STORAGE_ID,
