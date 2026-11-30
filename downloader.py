@@ -5,6 +5,7 @@ import math
 import asyncio
 import requests
 import aiohttp
+from urllib.parse import urlparse, urlunparse
 from telethon import helpers
 from telethon.tl.functions.upload import SaveBigFilePartRequest
 from telethon.tl.types import InputFileBig
@@ -27,6 +28,31 @@ HEADERS_BROWSER = {
     "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
     "Connection": "keep-alive"
 }
+
+
+def normalizar_url_nextcloud(url: str) -> str:
+    """
+    Converte links de compartilhamento público do Nextcloud/OwnCloud em URL de download direto.
+    Ex: https://nuvem.exemplo.com/s/TOKEN -> https://nuvem.exemplo.com/s/TOKEN/download
+    """
+    u = str(url or "").strip()
+    if not u.startswith(("http://", "https://")):
+        return u
+
+    parsed = urlparse(u)
+    path = parsed.path.rstrip("/")
+
+    # Link público padrão do Nextcloud (/s/<token> ou /index.php/s/<token>)
+    if re.search(r"(/index\.php)?/s/[^/]+$", path) and not path.endswith("/download"):
+        path = path + "/download"
+        return urlunparse(parsed._replace(path=path))
+
+    # Link direto do WebDAV (/remote.php/dav/files/<user>/<caminho>) sem ?download=1
+    if "/remote.php/dav/" in path and "download" not in (parsed.query or "").lower():
+        sep = "&" if parsed.query else ""
+        return u + f"{sep}download=1"
+
+    return u
 
 
 def normalizar_url_base_addon(url_base: str) -> str:
@@ -87,23 +113,25 @@ async def resolver_url_direta_async(url_original: str, headers_extra: dict = Non
     if not url_original:
         return url_original
 
-    if "urltech.gy" in url_original:
-        match = re.search(r'/(\d+\.mp4)', url_original)
+    url_preparada = normalizar_url_nextcloud(url_original)
+
+    if "urltech.gy" in url_preparada:
+        match = re.search(r'/(\d+\.mp4)', url_preparada)
         if match:
             id_mp4 = match.group(1)
             url_s3 = f"http://89.222.120.130:34871/s3v3/0-uncategorized/{id_mp4}"
-            logger.info(f"⚡ Bypass aplicado: {url_original} -> {url_s3}")
+            logger.info(f"⚡ Bypass aplicado: {url_preparada} -> {url_s3}")
             return url_s3
 
-    if "89.222.120.130" in url_original:
-        return url_original
+    if "89.222.120.130" in url_preparada:
+        return url_preparada
 
     headers = montar_headers_stream(headers_extra)
 
     try:
         timeout = aiohttp.ClientTimeout(total=15, connect=8)
         async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-            async with session.get(url_original, allow_redirects=False) as r_redir:
+            async with session.get(url_preparada, allow_redirects=False) as r_redir:
                 if r_redir.status in (301, 302, 303, 307, 308) and r_redir.headers.get("Location"):
                     destino = r_redir.headers["Location"]
                     logger.info(f"↪️ Redirect resolvido ({r_redir.status}): {destino}")
@@ -111,7 +139,7 @@ async def resolver_url_direta_async(url_original: str, headers_extra: dict = Non
     except Exception as e:
         logger.warning(f"⚠️ Resolução de URL padrão mantida: {e}")
 
-    return url_original
+    return url_preparada
 
 
 def ordenar_fontes(resultados: list) -> list:
@@ -363,7 +391,7 @@ async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict,
                 resp_ctx = session.get(url_final, allow_redirects=True)
                 r = await resp_ctx.__aenter__()
 
-                if r.status == 403:
+                if r.status == 403 and "/s/" not in url_final:
                     await resp_ctx.__aexit__(None, None, None)
                     logger.warning(f"⚠️ HTTP 403 no link de origem para {nome_base}. Tentando resolver fonte nova direto na VPS...")
                     alt_url, alt_headers = await _tentar_fonte_alternativa_vps(url_final, tipo, tmdb_info or {})
@@ -381,7 +409,7 @@ async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict,
 
                     content_type = r.headers.get('Content-Type', '').lower()
                     if 'html' in content_type or 'text' in content_type:
-                        raise ValueError("A URL retornou uma página Web em vez de um arquivo de vídeo.")
+                        raise ValueError("A URL retornou uma página Web em vez de um arquivo de vídeo (verifique se o link público do Nextcloud é de download direto).")
 
                     total_length = r.headers.get('Content-Length')
                     total_bytes = int(total_length) if total_length and total_length.isdigit() else 0

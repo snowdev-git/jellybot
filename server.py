@@ -22,7 +22,7 @@ from database import (
     obter_mapa_status_midias,
     media_existe_ou_na_fila
 )
-from downloader import buscar_fontes_indexadores, processar_e_hospedar_midia
+from downloader import buscar_fontes_indexadores, processar_e_hospedar_midia, normalizar_url_nextcloud
 
 FILA_PAUSADA = False
 _CACHE_STATUS_SERIES = {}
@@ -512,6 +512,84 @@ async def api_add_queue(request):
     return web.json_response({"success": True, "message": f"{titulo} adicionado à fila!"})
 
 
+async def api_nextcloud_add(request):
+    try:
+        data = await request.json()
+        url_raw = str(data.get("url_nextcloud", "")).strip()
+        if not url_raw.startswith(("http://", "https://")):
+            return web.json_response({"success": False, "message": "Informe uma URL válida do Nextcloud (http/https)."}, status=400)
+
+        url_download = normalizar_url_nextcloud(url_raw)
+        tipo_raw = str(data.get("tipo", "tv")).strip().lower()
+        tipo = "movie" if tipo_raw in ("movie", "filme") else "series"
+        tmdb_id = str(data.get("tmdb_id") or "0").strip()
+        titulo_input = re.sub(r'[\\/*?:"<>|]', "", str(data.get("titulo") or "")).strip()
+        ano_input = str(data.get("ano") or "0000").strip()[:4] or "0000"
+        qualidade = str(data.get("qualidade") or "1080p FHD (DUBLADO 🇧🇷) [Nextcloud]").strip()
+
+        tmdb_meta = {}
+        if tmdb_id and tmdb_id != "0" and Config.TMDB_API_KEY:
+            rota_tmdb = "movie" if tipo == "movie" else "tv"
+            try:
+                resp_tmdb = requests.get(
+                    f"https://api.themoviedb.org/3/{rota_tmdb}/{tmdb_id}?api_key={Config.TMDB_API_KEY}&language=pt-BR",
+                    timeout=8
+                )
+                if resp_tmdb.status_code == 200:
+                    tmdb_meta = resp_tmdb.json()
+            except Exception:
+                tmdb_meta = {}
+
+        if tipo == "movie":
+            nome_base = titulo_input or re.sub(r'[\\/*?:"<>|]', "", str(tmdb_meta.get("title") or "Filme")).strip() or "Filme"
+            ano = ano_input if ano_input != "0000" else (str(tmdb_meta.get("release_date") or "0000")[:4] or "0000")
+            nome_slug = re.sub(r'\W+', '_', nome_base).lower()
+            media_id = f"movie_{tmdb_id}_{nome_slug}_{ano}"
+            titulo = f"{nome_base} ({ano})" if ano and ano != "0000" else nome_base
+            tmdb_info = {
+                **tmdb_meta,
+                "id": tmdb_id,
+                "title": nome_base,
+                "release_date": tmdb_meta.get("release_date") or f"{ano}-01-01"
+            }
+        else:
+            season_num = int(data.get("season", 1))
+            ep_num = int(data.get("episode", 1))
+            nome_base = titulo_input or re.sub(r'[\\/*?:"<>|]', "", str(tmdb_meta.get("name") or "Serie")).strip() or "Serie"
+            ano = ano_input if ano_input != "0000" else (str(tmdb_meta.get("first_air_date") or "0000")[:4] or "0000")
+            media_id = f"tv_{tmdb_id}_s{season_num:02d}e{ep_num:02d}"
+            titulo = f"{nome_base} S{season_num:02d}E{ep_num:02d}"
+            tmdb_info = {
+                **tmdb_meta,
+                "id": tmdb_id,
+                "name": nome_base,
+                "season_number": season_num,
+                "episode_number": ep_num,
+                "first_air_date": tmdb_meta.get("first_air_date") or f"{ano}-01-01"
+            }
+
+        adicionar_a_fila(media_id, tipo, tmdb_id, titulo, ano, qualidade, url_download, tmdb_info)
+        if tipo == "series" and tmdb_id and tmdb_id != "0":
+            _CACHE_STATUS_SERIES.pop(str(tmdb_id), None)
+
+        _registrar_previa(
+            f"Nextcloud na fila: {titulo}",
+            [{"titulo": titulo, "qualidade": qualidade, "status": "PENDING"}]
+        )
+
+        msg_add = f"☁️ **[Nextcloud] Novo Item Enviado à Fila:**\n🎬 `{titulo}`\n🎧 Qualidade: `{qualidade}`"
+        await notificar_telegram_admin(msg_add)
+
+        return web.json_response({
+            "success": True,
+            "url_download": url_download,
+            "message": f"{titulo} adicionado à fila via Nextcloud!"
+        })
+    except Exception as e:
+        logger.error(f"❌ Erro ao adicionar item via Nextcloud: {e}")
+        return web.json_response({"success": False, "message": str(e)}, status=500)
+
+
 async def api_import_links(request):
     try:
         reader = await request.multipart()
@@ -858,6 +936,7 @@ async def handle_web_app(request):
         </div>
         <div class="flex flex-wrap justify-center gap-2">
             <button type="button" onclick="mudarAba('search')" id="tab-search" class="px-4 py-2 rounded-xl font-bold transition bg-blue-600 text-white shadow-lg shadow-blue-500/20"><i class="fa-solid fa-house mr-2"></i>Início & Pesquisa</button>
+            <button type="button" onclick="mudarAba('nextcloud')" id="tab-nextcloud" class="px-4 py-2 rounded-xl font-bold transition bg-slate-800 hover:bg-slate-700 text-slate-300"><i class="fa-solid fa-cloud mr-2"></i>Nextcloud</button>
             <button type="button" onclick="mudarAba('queue')" id="tab-queue" class="px-4 py-2 rounded-xl font-bold transition bg-slate-800 hover:bg-slate-700 text-slate-300"><i class="fa-solid fa-list-check mr-2"></i>Fila & Status</button>
             <button type="button" onclick="mudarAba('library')" id="tab-library" class="px-4 py-2 rounded-xl font-bold transition bg-slate-800 hover:bg-slate-700 text-slate-300"><i class="fa-solid fa-film mr-2"></i>Biblioteca</button>
         </div>
@@ -903,6 +982,82 @@ async def handle_web_app(request):
             </div>
 
             <div id="results-tmdb" class="hidden grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-6"></div>
+        </div>
+
+        <div id="sec-nextcloud" class="hidden space-y-6">
+            <div class="glass p-6 rounded-3xl space-y-5 border border-sky-500/20">
+                <div>
+                    <h2 class="text-xl font-extrabold text-sky-400 flex items-center gap-2">
+                        <i class="fa-solid fa-cloud-arrow-up"></i> Envio via Link do Nextcloud
+                    </h2>
+                    <p class="text-xs text-slate-400 mt-1">
+                        Cole o link público ou direto do arquivo no Nextcloud. A VPS baixa o arquivo, envia para o Telegram Storage, gera o <code class="text-slate-200">.strm</code> e atualiza o Jellyfin.
+                    </p>
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <div>
+                        <label class="block text-xs font-bold text-slate-300 mb-1.5">Tipo de Mídia</label>
+                        <select id="nc-tipo" onchange="alternarCamposNextcloud()" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-sm font-bold text-sky-400 focus:outline-none focus:border-sky-500">
+                            <option value="tv">📺 Série / Episódio</option>
+                            <option value="movie">🎬 Filme</option>
+                        </select>
+                    </div>
+
+                    <div>
+                        <label class="block text-xs font-bold text-slate-300 mb-1.5">Título no TMDB / Jellyfin</label>
+                        <input type="text" id="nc-titulo" placeholder="Ex: Cyberpunk Mercenários" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-sm text-white focus:outline-none focus:border-sky-500">
+                    </div>
+
+                    <div>
+                        <label class="block text-xs font-bold text-slate-300 mb-1.5">TMDB ID (opcional)</label>
+                        <input type="text" id="nc-tmdb-id" placeholder="Ex: 105248" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-sm text-white focus:outline-none focus:border-sky-500">
+                    </div>
+                </div>
+
+                <div id="nc-tv-fields" class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div>
+                        <label class="block text-xs font-bold text-slate-300 mb-1.5">Temporada</label>
+                        <input type="number" id="nc-season" min="1" value="1" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-sm text-white focus:outline-none focus:border-sky-500">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-bold text-slate-300 mb-1.5">Episódio</label>
+                        <input type="number" id="nc-episode" min="1" value="1" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-sm text-white focus:outline-none focus:border-sky-500">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-bold text-slate-300 mb-1.5">Ano (opcional)</label>
+                        <input type="text" id="nc-ano" placeholder="Ex: 2022" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-sm text-white focus:outline-none focus:border-sky-500">
+                    </div>
+                </div>
+
+                <div id="nc-movie-fields" class="hidden grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                        <label class="block text-xs font-bold text-slate-300 mb-1.5">Ano do Filme (opcional)</label>
+                        <input type="text" id="nc-ano-movie" placeholder="Ex: 2024" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-sm text-white focus:outline-none focus:border-sky-500">
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <div class="md:col-span-2">
+                        <label class="block text-xs font-bold text-slate-300 mb-1.5">Link do Nextcloud</label>
+                        <input type="text" id="nc-url" placeholder="https://seu-nextcloud.com/s/TOKEN ou .../download" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-sm text-white focus:outline-none focus:border-sky-500">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-bold text-slate-300 mb-1.5">Qualidade / Áudio</label>
+                        <input type="text" id="nc-qualidade" value="1080p FHD (DUBLADO 🇧🇷) [Nextcloud]" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-sm text-white focus:outline-none focus:border-sky-500">
+                    </div>
+                </div>
+
+                <div class="flex flex-wrap items-center justify-between gap-3 pt-2">
+                    <span class="text-xs text-slate-400">
+                        <i class="fa-solid fa-circle-info text-sky-400 mr-1"></i>
+                        Links públicos no formato <code class="text-slate-200">/s/&lt;token&gt;</code> recebem <code class="text-slate-200">/download</code> automaticamente.
+                    </span>
+                    <button type="button" id="btn-enviar-nextcloud" onclick="enviarLinkNextcloud()" class="bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-xs px-6 py-3 rounded-xl transition shadow-lg shadow-emerald-600/20 flex items-center gap-2">
+                        <i class="fa-solid fa-paper-plane"></i> Enviar para Fila da VPS
+                    </button>
+                </div>
+            </div>
         </div>
 
         <div id="sec-detail" class="hidden space-y-6">
@@ -1014,6 +1169,74 @@ async def handle_web_app(request):
             return String(str || '').replace(/\\\\/g, '\\\\\\\\').replace(/'/g, "\\\\'").replace(/"/g, '&quot;');
         }
 
+        function alternarCamposNextcloud() {
+            const tipo = document.getElementById('nc-tipo').value;
+            const tvFields = document.getElementById('nc-tv-fields');
+            const movieFields = document.getElementById('nc-movie-fields');
+            if (tipo === 'movie') {
+                tvFields.classList.add('hidden');
+                movieFields.classList.remove('hidden');
+                movieFields.classList.add('grid');
+            } else {
+                movieFields.classList.add('hidden');
+                movieFields.classList.remove('grid');
+                tvFields.classList.remove('hidden');
+            }
+        }
+
+        async function enviarLinkNextcloud() {
+            const urlNextcloud = document.getElementById('nc-url').value.trim();
+            const tipo = document.getElementById('nc-tipo').value;
+            const titulo = document.getElementById('nc-titulo').value.trim();
+            const tmdbId = document.getElementById('nc-tmdb-id').value.trim() || '0';
+            const season = parseInt(document.getElementById('nc-season').value || '1', 10);
+            const episode = parseInt(document.getElementById('nc-episode').value || '1', 10);
+            const ano = (tipo === 'movie'
+                ? document.getElementById('nc-ano-movie').value
+                : document.getElementById('nc-ano').value).trim() || '0000';
+            const qualidade = document.getElementById('nc-qualidade').value.trim() || '1080p FHD (DUBLADO 🇧🇷) [Nextcloud]';
+
+            if (!urlNextcloud) {
+                return showToast('Cole o link do Nextcloud antes de enviar!', 'warning');
+            }
+
+            const btn = document.getElementById('btn-enviar-nextcloud');
+            const textoOriginal = btn.innerHTML;
+            btn.disabled = true;
+            btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Enviando...';
+
+            try {
+                const res = await fetch('/api/nextcloud/add', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        url_nextcloud: urlNextcloud,
+                        tipo,
+                        titulo,
+                        tmdb_id: tmdbId,
+                        season,
+                        episode,
+                        ano,
+                        qualidade
+                    })
+                }).then(r => r.json());
+
+                if (res.success) {
+                    showToast(`✅ ${res.message}`, 'success');
+                    document.getElementById('nc-url').value = '';
+                    filtrarFila('active');
+                    mudarAba('queue');
+                } else {
+                    showToast(`❌ ${res.message || 'Erro ao adicionar via Nextcloud'}`, 'error');
+                }
+            } catch (e) {
+                showToast(`❌ Erro de rede: ${e}`, 'error');
+            } finally {
+                btn.disabled = false;
+                btn.innerHTML = textoOriginal;
+            }
+        }
+
         function renderBadgeSerie(estado, novosDisponiveis = 0) {
             if (estado === 'COMPLETA') {
                 return '<span class="bg-emerald-500 text-slate-950 font-black text-[10px] px-2.5 py-1 rounded-full shadow-lg"><i class="fa-solid fa-check-double mr-1"></i>SÉRIE COMPLETA</span>';
@@ -1103,7 +1326,7 @@ async def handle_web_app(request):
         }
 
         function mudarAba(t) {
-            ['search', 'detail', 'queue', 'library'].forEach(s => {
+            ['search', 'nextcloud', 'detail', 'queue', 'library'].forEach(s => {
                 const el = document.getElementById('sec-' + s);
                 if (el) el.classList.add('hidden');
                 const btn = document.getElementById('tab-' + s);
@@ -1783,6 +2006,7 @@ async def iniciar_servidor():
     app.router.add_get("/api/episodes", api_episodes)
     app.router.add_get("/api/sources", api_sources)
     app.router.add_post("/api/queue/add", api_add_queue)
+    app.router.add_post("/api/nextcloud/add", api_nextcloud_add)
     app.router.add_post("/api/queue/add_season", api_add_season_queue)
     app.router.add_post("/api/queue/toggle_pause", api_toggle_queue_pause)
     app.router.add_get("/api/queue", api_get_queue)
