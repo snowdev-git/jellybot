@@ -33,7 +33,7 @@ HEADERS_BROWSER = {
 def normalizar_url_nextcloud(url: str) -> str:
     """
     Converte links de compartilhamento público do Nextcloud/OwnCloud em URL de download direto.
-    Ex: https://nuvem.exemplo.com/s/TOKEN -> https://nuvem.exemplo.com/s/TOKEN/download
+    Ex: https://163.176.54.117:10443/s/TOKEN -> https://163.176.54.117:10443/s/TOKEN/download
     """
     u = str(url or "").strip()
     if not u.startswith(("http://", "https://")):
@@ -42,17 +42,26 @@ def normalizar_url_nextcloud(url: str) -> str:
     parsed = urlparse(u)
     path = parsed.path.rstrip("/")
 
-    # Link público padrão do Nextcloud (/s/<token> ou /index.php/s/<token>)
     if re.search(r"(/index\.php)?/s/[^/]+$", path) and not path.endswith("/download"):
         path = path + "/download"
-        return urlunparse(parsed._replace(path=path))
+        return urlunparse(parsed._replace(path=path, query=""))
 
-    # Link direto do WebDAV (/remote.php/dav/files/<user>/<caminho>) sem ?download=1
     if "/remote.php/dav/" in path and "download" not in (parsed.query or "").lower():
         sep = "&" if parsed.query else ""
         return u + f"{sep}download=1"
 
     return u
+
+
+def _precisa_ignorar_ssl(url: str) -> bool:
+    u = str(url or "").lower()
+    return ("163.176.54.117" in u) or ("/s/" in u and u.startswith("https://"))
+
+
+def _criar_connector(url: str) -> aiohttp.TCPConnector:
+    if _precisa_ignorar_ssl(url):
+        return aiohttp.TCPConnector(ssl=False)
+    return aiohttp.TCPConnector()
 
 
 def normalizar_url_base_addon(url_base: str) -> str:
@@ -130,7 +139,7 @@ async def resolver_url_direta_async(url_original: str, headers_extra: dict = Non
 
     try:
         timeout = aiohttp.ClientTimeout(total=15, connect=8)
-        async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
+        async with aiohttp.ClientSession(headers=headers, timeout=timeout, connector=_criar_connector(url_preparada)) as session:
             async with session.get(url_preparada, allow_redirects=False) as r_redir:
                 if r_redir.status in (301, 302, 303, 307, 308) and r_redir.headers.get("Location"):
                     destino = r_redir.headers["Location"]
@@ -387,7 +396,12 @@ async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict,
 
         try:
             timeout_cfg = aiohttp.ClientTimeout(total=None, connect=30, sock_read=30)
-            async with aiohttp.ClientSession(headers=headers_download, timeout=timeout_cfg) as session:
+            session = aiohttp.ClientSession(
+                headers=headers_download,
+                timeout=timeout_cfg,
+                connector=_criar_connector(url_final)
+            )
+            try:
                 resp_ctx = session.get(url_final, allow_redirects=True)
                 r = await resp_ctx.__aenter__()
 
@@ -399,7 +413,11 @@ async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict,
                         url_final = await resolver_url_direta_async(alt_url, headers_extra=alt_headers)
                         headers_download = montar_headers_stream(alt_headers)
                         await session.close()
-                        session = aiohttp.ClientSession(headers=headers_download, timeout=timeout_cfg)
+                        session = aiohttp.ClientSession(
+                            headers=headers_download,
+                            timeout=timeout_cfg,
+                            connector=_criar_connector(url_final)
+                        )
                         resp_ctx = session.get(url_final, allow_redirects=True)
                         r = await resp_ctx.__aenter__()
 
@@ -409,7 +427,7 @@ async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict,
 
                     content_type = r.headers.get('Content-Type', '').lower()
                     if 'html' in content_type or 'text' in content_type:
-                        raise ValueError("A URL retornou uma página Web em vez de um arquivo de vídeo (verifique se o link público do Nextcloud é de download direto).")
+                        raise ValueError("A URL retornou uma página Web em vez de um arquivo de vídeo.")
 
                     total_length = r.headers.get('Content-Length')
                     total_bytes = int(total_length) if total_length and total_length.isdigit() else 0
@@ -454,7 +472,8 @@ async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict,
                                     last_dl_log_time = now
                 finally:
                     await resp_ctx.__aexit__(None, None, None)
-                    await session.close()
+            finally:
+                await session.close()
 
         except Exception as err:
             raise ValueError(f"Falha na conexão de download assíncrono: {err}")
