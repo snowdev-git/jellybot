@@ -1,5 +1,6 @@
 import os
 import re
+import ssl
 import time
 import math
 import asyncio
@@ -60,7 +61,10 @@ def _precisa_ignorar_ssl(url: str) -> bool:
 
 def _criar_connector(url: str) -> aiohttp.TCPConnector:
     if _precisa_ignorar_ssl(url):
-        return aiohttp.TCPConnector(ssl=False)
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return aiohttp.TCPConnector(ssl=ctx)
     return aiohttp.TCPConnector()
 
 
