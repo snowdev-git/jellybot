@@ -5,12 +5,14 @@ from config import Config
 from logger import logger
 
 BASE_DIR = getattr(Config, 'BASE_DIR', os.path.dirname(os.path.abspath(__file__)))
-DB_PATH = os.path.join(BASE_DIR, "jellybot.db")
+DB_PATH = os.getenv("JELLYBOT_DB_PATH") or os.path.join(BASE_DIR, "jellybot.db")
+
 
 def get_connection():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
+
 
 def init_db():
     with get_connection() as conn:
@@ -38,6 +40,13 @@ def init_db():
             )
         """)
         cursor.execute("""
+            CREATE TABLE IF NOT EXISTS configuracoes (
+                chave TEXT PRIMARY KEY,
+                valor TEXT,
+                atualizado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        cursor.execute("""
             CREATE TABLE IF NOT EXISTS fila (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 media_id TEXT UNIQUE,
@@ -54,17 +63,40 @@ def init_db():
                 criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
-        
+
         cursor.execute("SELECT COUNT(*) FROM indexadores")
         if cursor.fetchone()[0] == 0:
             indexadores_padrao = [
                 ("SuperFlix / Torrentio", "https://torrentio.strem.fun"),
-                ("FrostStream", "https://froststream.fun")
+                ("FrostStream", Config.FROSTSTREAM_URL)
             ]
-            cursor.executemany("INSERT INTO indexadores (nome, url) VALUES (?, ?)", indexadores_padrao)
-            
+            cursor.executemany("INSERT OR IGNORE INTO indexadores (nome, url) VALUES (?, ?)", indexadores_padrao)
+
         conn.commit()
-    logger.info("💾 Base de dados SQLite e Tabela de Fila inicializadas.")
+    logger.info("💾 Base de dados SQLite, Configurações e Tabela de Fila inicializadas.")
+
+
+# --- CONFIGURAÇÕES ---
+def obter_config(chave: str, padrao=None):
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT valor FROM configuracoes WHERE chave = ? LIMIT 1", (chave,))
+        row = cursor.fetchone()
+        return row["valor"] if row and row["valor"] is not None else padrao
+
+
+def salvar_config(chave: str, valor: str):
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO configuracoes (chave, valor, atualizado_em)
+            VALUES (?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(chave) DO UPDATE SET
+                valor = excluded.valor,
+                atualizado_em = CURRENT_TIMESTAMP
+        """, (chave, str(valor)))
+        conn.commit()
+
 
 # --- MÍDIAS ---
 def salvar_midia(media_id, tmdb_id, tipo, titulo, ano, qualidade, msg_id_telegram, caminho_strm, status='COMPLETED'):
@@ -76,12 +108,14 @@ def salvar_midia(media_id, tmdb_id, tipo, titulo, ano, qualidade, msg_id_telegra
         """, (media_id, str(tmdb_id), tipo, titulo, ano, qualidade, str(msg_id_telegram), caminho_strm, status))
         conn.commit()
 
+
 def obter_midia(media_id):
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM midias WHERE media_id = ?", (media_id,))
         row = cursor.fetchone()
         return dict(row) if row else None
+
 
 def listar_midias(tipo=None):
     with get_connection() as conn:
@@ -93,11 +127,10 @@ def listar_midias(tipo=None):
         rows = cursor.fetchall()
         return [dict(r) for r in rows]
 
+
 def remover_midia(media_id):
     with get_connection() as conn:
         cursor = conn.cursor()
-        
-        # Localiza e remove o arquivo físico no servidor se existir
         cursor.execute("SELECT caminho_strm FROM midias WHERE media_id = ?", (media_id,))
         row = cursor.fetchone()
         if row and row["caminho_strm"] and os.path.exists(row["caminho_strm"]):
@@ -111,22 +144,21 @@ def remover_midia(media_id):
         cursor.execute("DELETE FROM fila WHERE media_id = ?", (media_id,))
         conn.commit()
 
+
 # --- MAPA DE MÍDIAS BAIXADAS E EM FILA ---
 def obter_mapa_status_midias():
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT media_id FROM midias WHERE status = 'COMPLETED'")
         salvos = {row["media_id"]: "COMPLETED" for row in cursor.fetchall()}
-        
+
         cursor.execute("SELECT media_id, status FROM fila")
         em_fila = {row["media_id"]: row["status"] for row in cursor.fetchall()}
-        
-        # Junta os dois dicionários (salvos sobrepõem)
-        mapa = {**em_fila, **salvos}
-        return mapa
+
+        return {**em_fila, **salvos}
+
 
 def media_existe_ou_na_fila(media_id):
-    """Retorna True se o media_id já estiver concluído na biblioteca ou ativo/pendente na fila."""
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT 1 FROM midias WHERE media_id = ? AND status = 'COMPLETED' LIMIT 1", (media_id,))
@@ -139,6 +171,7 @@ def media_existe_ou_na_fila(media_id):
         )
         return cursor.fetchone() is not None
 
+
 # --- FILA DE ESPERA ---
 def adicionar_a_fila(media_id, tipo, tmdb_id, titulo, ano, qualidade, url_fonte, tmdb_info):
     with get_connection() as conn:
@@ -146,8 +179,9 @@ def adicionar_a_fila(media_id, tipo, tmdb_id, titulo, ano, qualidade, url_fonte,
         cursor.execute("""
             INSERT OR REPLACE INTO fila (media_id, tipo, tmdb_id, titulo, ano, qualidade, url_fonte, tmdb_json, status, progresso_texto, erro_msg)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 'Aguardando na fila...', NULL)
-        """, (media_id, tipo, str(tmdb_id), titulo, str(ano), qualidade, url_fonte, json.dumps(tmdb_info)))
+        """, (media_id, tipo, str(tmdb_id), titulo, str(ano), qualidade, url_fonte, json.dumps(tmdb_info, ensure_ascii=False)))
         conn.commit()
+
 
 def obter_proximo_fila():
     with get_connection() as conn:
@@ -159,6 +193,7 @@ def obter_proximo_fila():
             d['tmdb_info'] = json.loads(d['tmdb_json']) if d.get('tmdb_json') else {}
             return d
         return None
+
 
 def atualizar_status_fila(item_id, status, progresso_texto=None, erro_msg=None):
     with get_connection() as conn:
@@ -173,6 +208,7 @@ def atualizar_status_fila(item_id, status, progresso_texto=None, erro_msg=None):
             cursor.execute("UPDATE fila SET status = ? WHERE id = ?", (status, item_id))
         conn.commit()
 
+
 def listar_fila():
     with get_connection() as conn:
         cursor = conn.cursor()
@@ -180,17 +216,20 @@ def listar_fila():
         rows = cursor.fetchall()
         return [dict(r) for r in rows]
 
+
 def remover_item_fila(item_id):
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("DELETE FROM fila WHERE id = ?", (item_id,))
         conn.commit()
 
+
 def resetar_item_fila(item_id):
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("UPDATE fila SET status = 'PENDING', progresso_texto = 'Aguardando na fila...', erro_msg = NULL WHERE id = ?", (item_id,))
         conn.commit()
+
 
 # --- INDEXADORES ---
 def carregar_indexadores():
@@ -200,12 +239,27 @@ def carregar_indexadores():
         rows = cursor.fetchall()
         return [dict(r) for r in rows]
 
+
+def atualizar_url_indexador(nome: str, url: str, ativo: int = 1):
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO indexadores (nome, url, ativo)
+            VALUES (?, ?, ?)
+            ON CONFLICT(nome) DO UPDATE SET
+                url = excluded.url,
+                ativo = excluded.ativo
+        """, (nome, url, int(ativo)))
+        conn.commit()
+
+
 def listar_todos_indexadores():
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM indexadores")
         rows = cursor.fetchall()
         return [dict(r) for r in rows]
+
 
 def alternar_status_indexador(idx_id):
     with get_connection() as conn:

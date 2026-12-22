@@ -10,6 +10,7 @@ from config import Config
 from logger import logger
 from telegram_client import client
 from database import (
+    init_db,
     obter_midia,
     listar_midias,
     remover_midia,
@@ -20,10 +21,22 @@ from database import (
     remover_item_fila,
     resetar_item_fila,
     obter_mapa_status_midias,
-    media_existe_ou_na_fila
+    media_existe_ou_na_fila,
+    salvar_config,
+    atualizar_url_indexador,
 )
-from downloader import buscar_fontes_indexadores, processar_e_hospedar_midia, normalizar_url_nextcloud
+from downloader import (
+    buscar_fontes_indexadores,
+    processar_e_hospedar_midia,
+    normalizar_url_nextcloud,
+    coletar_e_enfileirar_temporadas_async,
+    normalizar_url_base_addon,
+    obter_url_froststream_ativa,
+)
 
+# ==============================================================================
+# 1. ESTADO GLOBAL & FUNÇÕES AUXILIARES
+# ==============================================================================
 FILA_PAUSADA = False
 _CACHE_STATUS_SERIES = {}
 _TTL_CACHE_SERIES = 1800
@@ -33,6 +46,16 @@ _ULTIMA_PREVIA_ADICAO = {
     "quantidade": 0,
     "itens": [],
     "ts": 0
+}
+
+COLETOR_JOB = {
+    "status": "idle",  # idle | running | done | error
+    "atual": "",
+    "titulo": "",
+    "adicionados": 0,
+    "pulados_existentes": 0,
+    "pulados_sem_fonte": 0,
+    "erros": [],
 }
 
 
@@ -48,8 +71,77 @@ def _registrar_previa(resumo: str, itens_preview: list):
 
 
 def e_fonte_dublada(qualidade_str: str) -> bool:
-    q = str(qualidade_str).upper()
-    return "DUBLADO" in q and "LEGENDADO" not in q
+    q = str(qualidade_str or "").upper()
+    tem_pt = any(t in q for t in ["DUBLADO", "PORTUGUÊS", "PORTUGUES", "PT-BR", "PT/BR", "PTBR", "🇧🇷"])
+    return tem_pt and "LEGENDADO" not in q
+
+
+def _extrair_se_catalogacao(texto: str):
+    t = str(texto or "")
+    m = re.search(r"[Ss](\d{1,2})[ ._-]?[Ee](\d{1,3})", t)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    m2 = re.search(r"\b(\d{1,2})x(\d{1,3})\b", t)
+    if m2:
+        return int(m2.group(1)), int(m2.group(2))
+    m3 = re.search(r"\b[Ee][Pp]?[ ._-]?(\d{1,3})\b", t)
+    if m3:
+        return 1, int(m3.group(1))
+    return None, None
+
+
+def _resolver_metadados_serie_catalogacao(tmdb_id_raw: str, titulo_raw: str, ano_raw: str) -> dict:
+    tid = str(tmdb_id_raw or "").strip()
+    tit = re.sub(r'[\\/*?:"<>|]', "", str(titulo_raw or "")).strip()
+    ano = str(ano_raw or "").strip()[:4]
+    meta = {
+        "id": tid if tid.isdigit() else "0",
+        "name": tit or "Serie",
+        "first_air_date": f"{ano}-01-01" if ano.isdigit() and ano != "0000" else "0000",
+        "vote_average": "N/A",
+        "overview": "Catalogado automaticamente pela aplicação."
+    }
+
+    if not Config.TMDB_API_KEY:
+        return meta
+
+    try:
+        if meta["id"] != "0":
+            r = requests.get(
+                f"https://api.themoviedb.org/3/tv/{meta['id']}?api_key={Config.TMDB_API_KEY}&language=pt-BR",
+                timeout=8
+            )
+            if r.status_code == 200:
+                d = r.json()
+                meta.update({
+                    "id": str(d.get("id") or meta["id"]),
+                    "name": re.sub(r'[\\/*?:"<>|]', "", str(d.get("name") or meta["name"])).strip(),
+                    "first_air_date": str(d.get("first_air_date") or meta["first_air_date"]),
+                    "vote_average": d.get("vote_average", "N/A"),
+                    "overview": str(d.get("overview") or meta["overview"])
+                })
+                return meta
+
+        if tit:
+            r = requests.get(
+                f"https://api.themoviedb.org/3/search/tv?api_key={Config.TMDB_API_KEY}&query={tit}&language=pt-BR",
+                timeout=8
+            )
+            if r.status_code == 200:
+                res = (r.json().get("results") or [])
+                if res:
+                    top = res[0]
+                    meta.update({
+                        "id": str(top.get("id") or meta["id"]),
+                        "name": re.sub(r'[\\/*?:"<>|]', "", str(top.get("name") or meta["name"])).strip(),
+                        "first_air_date": str(top.get("first_air_date") or meta["first_air_date"]),
+                        "vote_average": top.get("vote_average", "N/A"),
+                        "overview": str(top.get("overview") or meta["overview"])
+                    })
+    except Exception as e:
+        logger.warning(f"⚠️ Catalogação TMDB usou fallback para '{tit}': {e}")
+
+    return meta
 
 
 async def notificar_telegram_admin(texto: str, caminho_file: str = None):
@@ -175,6 +267,9 @@ async def avaliar_estado_serie_tmdb(session: aiohttp.ClientSession, tmdb_id: str
     }
 
 
+# ==============================================================================
+# 2. WORKER DA FILA DE PROCESSAMENTO
+# ==============================================================================
 async def worker_fila_processamento():
     global FILA_PAUSADA
     logger.info("⚙️ Worker de Fila de Espera iniciado e monitorando novas solicitações...")
@@ -189,6 +284,7 @@ async def worker_fila_processamento():
                     url_fonte = item['url_fonte']
                     tipo = item['tipo']
                     tmdb_info = item['tmdb_info']
+                    headers_extra = tmdb_info.get("headers_extra") if isinstance(tmdb_info, dict) else None
 
                     logger.info(f"▶️ [FILA] A iniciar processamento do item: {titulo}")
 
@@ -200,9 +296,13 @@ async def worker_fila_processamento():
                         ep_num = tmdb_info.get('episode_number', 1)
 
                         url_tmdb = f"https://api.themoviedb.org/3/tv/{tmdb_id}?api_key={Config.TMDB_API_KEY}&language=pt-BR&append_to_response=external_ids"
+                        imdb_id = None
                         try:
-                            res_tv = requests.get(url_tmdb, timeout=10).json()
-                            imdb_id = res_tv.get('external_ids', {}).get('imdb_id')
+                            async with aiohttp.ClientSession() as session:
+                                async with session.get(url_tmdb, timeout=aiohttp.ClientTimeout(total=10)) as resp_tv:
+                                    if resp_tv.status == 200:
+                                        res_tv = await resp_tv.json()
+                                        imdb_id = res_tv.get('external_ids', {}).get('imdb_id')
                         except Exception:
                             imdb_id = None
 
@@ -224,6 +324,7 @@ async def worker_fila_processamento():
                         fonte_escolhida = dublados[0]
                         url_fonte = fonte_escolhida['url']
                         qualidade = fonte_escolhida['qualidade']
+                        headers_extra = fonte_escolhida.get('headers') or headers_extra
 
                     msg_inicio = f"⏳ **[JellyBot Web] Processamento Iniciado:**\n🎬 `{titulo}`\n🎧 Qualidade: `{qualidade}`"
                     await notificar_telegram_admin(msg_inicio)
@@ -238,7 +339,8 @@ async def worker_fila_processamento():
                         tipo=tipo,
                         tmdb_info=tmdb_info,
                         qualidade=qualidade,
-                        progress_callback=callback_progresso
+                        progress_callback=callback_progresso,
+                        headers_extra=headers_extra,
                     )
 
                     if sucesso:
@@ -266,6 +368,9 @@ async def worker_fila_processamento():
             await asyncio.sleep(5)
 
 
+# ==============================================================================
+# 3. STREAMING TELEGRAM (/stream/{media_id})
+# ==============================================================================
 async def handle_stream(request):
     media_id = request.match_info.get("media_id")
     midia = obter_midia(media_id)
@@ -364,6 +469,140 @@ async def handle_stream(request):
         return web.Response(status=500, text=f"Erro interno no servidor de streaming: {e}")
 
 
+# ==============================================================================
+# 4. FROSTSTREAM ADDON & COLETOR DE TEMPORADAS
+# ==============================================================================
+async def api_get_froststream(request):
+    url_ativa = obter_url_froststream_ativa()
+    return web.json_response({
+        "success": True,
+        "url": url_ativa,
+        "manifest_url": f"{url_ativa}/manifest.json" if url_ativa else "",
+        "configure_url": Config.FROSTSTREAM_CONFIGURE_URL,
+    })
+
+
+async def api_set_froststream(request):
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"success": False, "message": "JSON inválido."}, status=400)
+
+    base_url = normalizar_url_base_addon(data.get("url", ""))
+    if not base_url.startswith(("http://", "https://")):
+        return web.json_response({"success": False, "message": "URL do FrostStream inválida."}, status=400)
+
+    manifest_ok = False
+    manifest_status = None
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{base_url}/manifest.json", timeout=aiohttp.ClientTimeout(total=8)) as r:
+                manifest_status = r.status
+                manifest_ok = r.status == 200
+    except Exception as e:
+        logger.warning(f"⚠️ Falha ao testar manifest do FrostStream: {e}")
+        manifest_ok = False
+
+    salvar_config("froststream_url", base_url)
+    atualizar_url_indexador("FrostStream", base_url, ativo=1)
+
+    return web.json_response({
+        "success": True,
+        "url": base_url,
+        "manifest_url": f"{base_url}/manifest.json",
+        "manifest_ok": manifest_ok,
+        "manifest_status": manifest_status,
+        "message": "FrostStream atualizado!" if manifest_ok else "Salvo no banco (manifest não respondeu no teste)."
+    })
+
+
+async def _rodar_coletor_temporadas_bg(payload: dict):
+    global COLETOR_JOB
+    COLETOR_JOB = {
+        "status": "running",
+        "atual": "Consultando TMDB...",
+        "titulo": "",
+        "adicionados": 0,
+        "pulados_existentes": 0,
+        "pulados_sem_fonte": 0,
+        "erros": [],
+    }
+
+    def _cb(texto):
+        COLETOR_JOB["atual"] = texto
+
+    try:
+        res = await coletar_e_enfileirar_temporadas_async(
+            tmdb_id=str(payload.get("tmdb_id", "")).strip(),
+            temporadas_raw=payload.get("temporadas", "1"),
+            ep_inicio=int(payload.get("ep_inicio") or 1),
+            apenas_dublado=bool(payload.get("apenas_dublado", True)),
+            addon_url_override=str(payload.get("addon_url") or "").strip(),
+            progress_cb=_cb,
+        )
+        COLETOR_JOB.update({
+            "status": "done",
+            "atual": "Concluído",
+            "titulo": res["titulo"],
+            "adicionados": res["adicionados"],
+            "pulados_existentes": res["pulados_existentes"],
+            "pulados_sem_fonte": res["pulados_sem_fonte"],
+            "erros": res["erros"],
+        })
+        if res["adicionados"] > 0:
+            _CACHE_STATUS_SERIES.pop(str(res["tmdb_id"]), None)
+            _registrar_previa(
+                f"Coletor FrostStream — {res['titulo']}: {res['adicionados']} ep(s) na fila",
+                [{"titulo": f"{res['titulo']} (T{res['temporadas']})", "qualidade": "FrostStream", "status": "PENDING"}]
+            )
+            await notificar_telegram_admin(
+                f"⚡ **[Coletor FrostStream] {res['titulo']}**\n"
+                f"📥 **Na fila:** `{res['adicionados']}` | ⏭️ **Existentes:** `{res['pulados_existentes']}` | ⚠️ **Sem fonte:** `{res['pulados_sem_fonte']}`"
+            )
+    except Exception as e:
+        logger.error(f"❌ Erro no coletor de temporadas: {e}")
+        COLETOR_JOB["status"] = "error"
+        COLETOR_JOB["atual"] = str(e)
+        COLETOR_JOB["erros"].append(str(e))
+
+
+async def api_collector_seasons(request):
+    if COLETOR_JOB.get("status") == "running":
+        return web.json_response(
+            {"success": False, "message": "Já existe uma coleta de temporadas em andamento."},
+            status=409,
+        )
+
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"success": False, "message": "JSON inválido."}, status=400)
+
+    tmdb_id = str(data.get("tmdb_id") or "").strip()
+    if not tmdb_id:
+        return web.json_response({"success": False, "message": "Informe o TMDB ID da série."}, status=400)
+
+    try:
+        ep_inicio = int(data.get("ep_inicio") or 1)
+        if ep_inicio < 1:
+            ep_inicio = 1
+    except (TypeError, ValueError):
+        return web.json_response({"success": False, "message": "Episódio inicial inválido."}, status=400)
+
+    data["ep_inicio"] = ep_inicio
+    COLETOR_JOB["status"] = "running"
+    COLETOR_JOB["atual"] = "Iniciando coleta..."
+    asyncio.create_task(_rodar_coletor_temporadas_bg(data))
+    return web.json_response({"success": True, "message": "Coleta de temporadas iniciada na VPS!"})
+
+
+async def api_collector_seasons_status(request):
+    return web.json_response(dict(COLETOR_JOB))
+
+
+# ==============================================================================
+# 5. API TMDB, FONTES & CATÁLOGO
+# ==============================================================================
 async def api_search(request):
     q = request.query.get('q', '').strip()
     tipo = request.query.get('tipo', 'movie')
@@ -474,6 +713,9 @@ async def api_sources(request):
         return web.json_response({"error": str(e)}, status=500)
 
 
+# ==============================================================================
+# 6. API FILA, NEXTCLOUD, IMPORTAÇÃO JSON & LOTE DE TEMPORADA
+# ==============================================================================
 async def api_add_queue(request):
     data = await request.json()
     tipo = data.get("tipo")
@@ -587,6 +829,115 @@ async def api_nextcloud_add(request):
         })
     except Exception as e:
         logger.error(f"❌ Erro ao adicionar item via Nextcloud: {e}")
+        return web.json_response({"success": False, "message": str(e)}, status=500)
+
+
+async def api_season_import_batch(request):
+    try:
+        data = await request.json()
+        tmdb_id_in = str(data.get("tmdb_id") or "").strip()
+        titulo_in = str(data.get("titulo") or "").strip()
+        ano_in = str(data.get("ano") or "").strip()
+        temporada_filtro = int(data["season"]) if str(data.get("season") or "").strip().isdigit() else None
+        qualidade = str(data.get("qualidade") or "1080p FHD (DUBLADO 🇧🇷) [Nextcloud]").strip()
+        linhas_raw = str(data.get("linhas") or "").splitlines()
+
+        if not linhas_raw:
+            return web.json_response({"success": False, "message": "Informe ao menos uma linha com episódio e URL."}, status=400)
+
+        serie_meta = _resolver_metadados_serie_catalogacao(tmdb_id_in, titulo_in, ano_in)
+        tmdb_id = str(serie_meta["id"])
+        nome_limpo = re.sub(r'[\\/*?:"<>|]', "", str(serie_meta["name"])).strip() or "Serie"
+        ano = str(serie_meta.get("first_air_date") or "0000")[:4] or "0000"
+
+        candidatos = []
+        linhas_sem_padrao = 0
+
+        for linha in linhas_raw:
+            l = linha.strip()
+            if not l or l.startswith("#"):
+                continue
+
+            url_match = re.search(r"https?://\S+", l)
+            if not url_match:
+                linhas_sem_padrao += 1
+                continue
+            url_limpa = normalizar_url_nextcloud(url_match.group(0).rstrip(",;\"'"))
+
+            s_num, e_num = _extrair_se_catalogacao(l)
+            if not s_num or not e_num:
+                linhas_sem_padrao += 1
+                continue
+
+            if temporada_filtro is not None and s_num != temporada_filtro:
+                continue
+
+            candidatos.append({
+                "season": s_num,
+                "episode": e_num,
+                "url": url_limpa
+            })
+
+        candidatos.sort(key=lambda x: (x["season"], x["episode"]))
+
+        adicionados = 0
+        duplicados = 0
+        preview_itens = []
+
+        for ep in candidatos:
+            s_num = ep["season"]
+            e_num = ep["episode"]
+            media_id = f"tv_{tmdb_id}_s{s_num:02d}e{e_num:02d}"
+
+            if media_existe_ou_na_fila(media_id):
+                duplicados += 1
+                continue
+
+            titulo_ep = f"{nome_limpo} S{s_num:02d}E{e_num:02d}"
+            tmdb_info_ep = {
+                **serie_meta,
+                "season_number": s_num,
+                "episode_number": e_num
+            }
+
+            adicionar_a_fila(
+                media_id=media_id,
+                tipo="series",
+                tmdb_id=tmdb_id,
+                titulo=titulo_ep,
+                ano=ano,
+                qualidade=qualidade,
+                url_fonte=ep["url"],
+                tmdb_info=tmdb_info_ep
+            )
+            adicionados += 1
+            preview_itens.append({"titulo": titulo_ep, "qualidade": qualidade, "status": "PENDING"})
+
+        if tmdb_id and tmdb_id != "0":
+            _CACHE_STATUS_SERIES.pop(tmdb_id, None)
+
+        if adicionados > 0:
+            _registrar_previa(
+                f"{nome_limpo}: {adicionados} episódio(s) catalogado(s) e ordenados ({duplicados} duplicado(s))",
+                preview_itens
+            )
+            await notificar_telegram_admin(
+                f"🎬 **[Catalogador de Temporada] {nome_limpo}**\n"
+                f"✅ **Adicionados em ordem:** `{adicionados}`\n"
+                f"⏭️ **Duplicados ignorados:** `{duplicados}`"
+            )
+
+        return web.json_response({
+            "success": True,
+            "adicionados": adicionados,
+            "duplicados": duplicados,
+            "linhas_ignoradas": linhas_sem_padrao,
+            "tmdb_id": tmdb_id,
+            "titulo": nome_limpo,
+            "message": f"{nome_limpo}: {adicionados} episódio(s) na fila em ordem ({duplicados} duplicado(s) ignorado(s))."
+        })
+    except Exception as e:
+        logger.error(f"❌ Erro na importação catalogada de temporada: {e}")
         return web.json_response({"success": False, "message": str(e)}, status=500)
 
 
@@ -734,7 +1085,7 @@ async def api_add_season_queue(request):
         nome_limpo = re.sub(r'[\\/*?:"<>|]', "", str(res_tv.get("name", "Serie"))).strip()
         ano = str(res_tv.get("first_air_date", "0000"))[:4]
 
-        for ep in episodes:
+        for ep in sorted(episodes, key=lambda x: int(x.get("episode_number", 1))):
             if not _episodio_ja_lancado(ep, hoje_str):
                 nao_lancados += 1
                 continue
@@ -742,7 +1093,7 @@ async def api_add_season_queue(request):
             ep_num = int(ep.get('episode_number', 1))
             media_id = f"tv_{tmdb_id}_s{season_num:02d}e{ep_num:02d}"
 
-            if mapa_status.get(media_id) in ['COMPLETED', 'PROCESSING', 'PENDING']:
+            if mapa_status.get(media_id) in ['COMPLETED', 'PROCESSING', 'PENDING'] or media_existe_ou_na_fila(media_id):
                 ja_existentes += 1
                 continue
 
@@ -911,6 +1262,9 @@ async def api_series_continue(request):
     return web.json_response({"status": "success", "results": resultado})
 
 
+# ==============================================================================
+# 7. PAINEL WEB (/web)
+# ==============================================================================
 async def handle_web_app(request):
     html = """<!DOCTYPE html>
 <html lang="pt-BR">
@@ -936,7 +1290,7 @@ async def handle_web_app(request):
         </div>
         <div class="flex flex-wrap justify-center gap-2">
             <button type="button" onclick="mudarAba('search')" id="tab-search" class="px-4 py-2 rounded-xl font-bold transition bg-blue-600 text-white shadow-lg shadow-blue-500/20"><i class="fa-solid fa-house mr-2"></i>Início & Pesquisa</button>
-            <button type="button" onclick="mudarAba('nextcloud')" id="tab-nextcloud" class="px-4 py-2 rounded-xl font-bold transition bg-slate-800 hover:bg-slate-700 text-slate-300"><i class="fa-solid fa-cloud mr-2"></i>Nextcloud</button>
+            <button type="button" onclick="mudarAba('nextcloud')" id="tab-nextcloud" class="px-4 py-2 rounded-xl font-bold transition bg-slate-800 hover:bg-slate-700 text-slate-300"><i class="fa-solid fa-cloud mr-2"></i>Nextcloud & Temporada</button>
             <button type="button" onclick="mudarAba('queue')" id="tab-queue" class="px-4 py-2 rounded-xl font-bold transition bg-slate-800 hover:bg-slate-700 text-slate-300"><i class="fa-solid fa-list-check mr-2"></i>Fila & Status</button>
             <button type="button" onclick="mudarAba('library')" id="tab-library" class="px-4 py-2 rounded-xl font-bold transition bg-slate-800 hover:bg-slate-700 text-slate-300"><i class="fa-solid fa-film mr-2"></i>Biblioteca</button>
         </div>
@@ -985,10 +1339,35 @@ async def handle_web_app(request):
         </div>
 
         <div id="sec-nextcloud" class="hidden space-y-6">
+            <div class="glass p-6 rounded-3xl space-y-4 border border-amber-500/30">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                        <h2 class="text-xl font-extrabold text-amber-400 flex items-center gap-2">
+                            <i class="fa-solid fa-bolt"></i> Coletor de Temporadas (FrostStream direto na VPS)
+                        </h2>
+                        <p class="text-xs text-slate-400 mt-1">
+                            Atualize o link do FrostStream e colete intervalos de temporadas (ex: <code class="text-slate-200">1-4</code>) direto para a fila.
+                        </p>
+                    </div>
+                    <a id="frost-configure-link" href="https://froststream.cloutteam.com/configure" target="_blank" rel="noopener noreferrer" class="text-xs font-bold text-sky-400 underline">Abrir /configure</a>
+                </div>
+                <div class="flex flex-col md:flex-row gap-3">
+                    <input type="text" id="frost-url-input" placeholder="https://froststream.cloutteam.com/usr_.../manifest.json" class="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-sm text-white focus:outline-none focus:border-amber-500">
+                    <button type="button" onclick="salvarFrostStream()" class="bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-xs px-5 py-3 rounded-xl transition">Salvar &amp; Testar Link</button>
+                </div>
+                <div class="grid grid-cols-1 md:grid-cols-4 gap-3">
+                    <input type="text" id="frost-tmdb-id" placeholder="TMDB ID (ex: 86831)" class="bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-sm text-white focus:outline-none focus:border-amber-500">
+                    <input type="text" id="frost-seasons" value="1" placeholder="Temporadas (ex: 3 ou 1-4)" class="bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-sm text-white focus:outline-none focus:border-amber-500">
+                    <input type="number" id="frost-ep-inicio" min="1" value="1" class="bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-sm text-white focus:outline-none focus:border-amber-500">
+                    <button type="button" onclick="iniciarColetaFrostStream()" class="bg-blue-600 hover:bg-blue-500 text-white font-extrabold text-xs px-5 py-3 rounded-xl transition">Coletar na Fila</button>
+                </div>
+                <p id="frost-job-status" class="text-xs font-mono text-slate-300"></p>
+            </div>
+
             <div class="glass p-6 rounded-3xl space-y-5 border border-sky-500/20">
                 <div>
                     <h2 class="text-xl font-extrabold text-sky-400 flex items-center gap-2">
-                        <i class="fa-solid fa-cloud-arrow-up"></i> Envio via Link do Nextcloud
+                        <i class="fa-solid fa-cloud-arrow-up"></i> Envio Unitário via Link do Nextcloud
                     </h2>
                     <p class="text-xs text-slate-400 mt-1">
                         Cole o link público ou direto do arquivo no Nextcloud. A VPS baixa o arquivo, envia para o Telegram Storage, gera o <code class="text-slate-200">.strm</code> e atualiza o Jellyfin.
@@ -1058,6 +1437,47 @@ async def handle_web_app(request):
                     </button>
                 </div>
             </div>
+
+            <div class="glass p-6 rounded-3xl space-y-5 border border-indigo-500/30">
+                <div>
+                    <h2 class="text-xl font-extrabold text-indigo-400 flex items-center gap-2">
+                        <i class="fa-solid fa-layer-group"></i> Catalogador &amp; Upload de Temporada em Lote
+                    </h2>
+                    <p class="text-xs text-slate-400 mt-1">
+                        Cole vários links/arquivos de uma temporada (um por linha). A aplicação separa <code class="text-slate-200">SxxEyy</code>, ordena na sequência correta, cataloga no TMDB e ignora episódios já baixados ou na fila.
+                    </p>
+                </div>
+
+                <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
+                    <div>
+                        <label class="block text-xs font-bold text-slate-300 mb-1.5">TMDB ID da Série</label>
+                        <input type="text" id="batch-tmdb-id" placeholder="Ex: 105248" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-sm text-white focus:outline-none focus:border-indigo-500">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-bold text-slate-300 mb-1.5">Título da Série</label>
+                        <input type="text" id="batch-titulo" placeholder="Ex: Cyberpunk Mercenários" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-sm text-white focus:outline-none focus:border-indigo-500">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-bold text-slate-300 mb-1.5">Filtrar Temporada (opcional)</label>
+                        <input type="number" id="batch-season" min="1" placeholder="Ex: 2" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-sm text-white focus:outline-none focus:border-indigo-500">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-bold text-slate-300 mb-1.5">Qualidade / Origem</label>
+                        <input type="text" id="batch-qualidade" value="1080p FHD (DUBLADO 🇧🇷) [Nextcloud]" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-sm text-white focus:outline-none focus:border-indigo-500">
+                    </div>
+                </div>
+
+                <div>
+                    <label class="block text-xs font-bold text-slate-300 mb-1.5">Lista de Episódios / URLs (um por linha)</label>
+                    <textarea id="batch-linhas" rows="6" placeholder="S02E01 | https://163.176.54.117:10443/s/TOKEN1&#10;S02E02 | https://163.176.54.117:10443/s/TOKEN2&#10;https://exemplo.com/Serie.S02E03.1080p.mp4" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-4 py-3 text-xs font-mono text-white focus:outline-none focus:border-indigo-500"></textarea>
+                </div>
+
+                <div class="flex justify-end">
+                    <button type="button" id="btn-enviar-lote-temporada" onclick="enviarLoteTemporada()" class="bg-indigo-600 hover:bg-indigo-500 text-white font-extrabold text-xs px-6 py-3 rounded-xl transition shadow-lg shadow-indigo-600/20 flex items-center gap-2">
+                        <i class="fa-solid fa-wand-magic-sparkles"></i> Catalogar e Enfileirar Temporada
+                    </button>
+                </div>
+            </div>
         </div>
 
         <div id="sec-detail" class="hidden space-y-6">
@@ -1089,7 +1509,7 @@ async def handle_web_app(request):
                     <h2 class="text-xl font-extrabold text-slate-100 flex items-center gap-2"><i class="fa-solid fa-list-check text-sky-400"></i> Fila de Automação</h2>
                     <span id="queue-status-badge" class="text-xs px-3 py-1 rounded-full font-bold"></span>
                 </div>
-                
+
                 <div class="flex flex-wrap bg-slate-900 p-1.5 rounded-2xl border border-slate-800 gap-1 text-xs font-bold w-full lg:w-auto justify-center">
                     <button type="button" onclick="filtrarFila('active')" id="q-filter-active" class="px-4 py-2 rounded-xl transition bg-sky-600 text-white">⏳ Em Fila</button>
                     <button type="button" onclick="filtrarFila('completed')" id="q-filter-completed" class="px-4 py-2 rounded-xl transition text-slate-400 hover:text-white">✅ Concluídos</button>
@@ -1162,11 +1582,78 @@ async def handle_web_app(request):
         let lastQueueState = {};
         let filtroBibliotecaAtual = 'all';
         let filtroFilaAtual = 'active';
+        let frostPollTimer = null;
         const LIMITE_FILA_TELA = 20;
         const LIMITE_BIBLIOTECA_TELA = 36;
 
         function escaparJs(str) {
             return String(str || '').replace(/\\\\/g, '\\\\\\\\').replace(/'/g, "\\\\'").replace(/"/g, '&quot;');
+        }
+
+        async function carregarFrostStream() {
+            try {
+                const r = await fetch('/api/addon/froststream').then(x => x.json());
+                if (r.url) document.getElementById('frost-url-input').value = r.manifest_url || r.url;
+                if (r.configure_url) document.getElementById('frost-configure-link').href = r.configure_url;
+                const st = await fetch('/api/collector/seasons/status').then(x => x.json());
+                if (st && st.status && st.status !== 'idle') {
+                    const el = document.getElementById('frost-job-status');
+                    el.textContent = `[${st.status}] ${st.atual || ''} | +${st.adicionados || 0} na fila | dup: ${st.pulados_existentes || 0} | sem fonte: ${st.pulados_sem_fonte || 0}`;
+                    if (st.status === 'running') acompanharColetaFrostStream();
+                }
+            } catch (e) {}
+        }
+
+        async function salvarFrostStream() {
+            const url = document.getElementById('frost-url-input').value.trim();
+            if (!url) return showToast('Informe o link do FrostStream!', 'warning');
+            try {
+                const r = await fetch('/api/addon/froststream', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ url })
+                }).then(x => x.json());
+                showToast(r.message || 'Atualizado', r.manifest_ok ? 'success' : 'warning');
+                if (r.manifest_url) document.getElementById('frost-url-input').value = r.manifest_url;
+            } catch (e) {
+                showToast(`❌ Erro ao salvar FrostStream: ${e}`, 'error');
+            }
+        }
+
+        async function iniciarColetaFrostStream() {
+            const tmdb_id = document.getElementById('frost-tmdb-id').value.trim();
+            const temporadas = document.getElementById('frost-seasons').value.trim() || '1';
+            const ep_inicio = parseInt(document.getElementById('frost-ep-inicio').value || '1', 10);
+            const addon_url = document.getElementById('frost-url-input').value.trim();
+            if (!tmdb_id) return showToast('Informe o TMDB ID da série!', 'warning');
+
+            try {
+                const r = await fetch('/api/collector/seasons', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ tmdb_id, temporadas, ep_inicio, apenas_dublado: true, addon_url })
+                }).then(x => x.json());
+                showToast(r.message || 'Coleta iniciada', r.success ? 'success' : 'error');
+                if (r.success) acompanharColetaFrostStream();
+            } catch (e) {
+                showToast(`❌ Erro ao iniciar coleta: ${e}`, 'error');
+            }
+        }
+
+        function acompanharColetaFrostStream() {
+            const el = document.getElementById('frost-job-status');
+            if (frostPollTimer) clearInterval(frostPollTimer);
+            frostPollTimer = setInterval(async () => {
+                try {
+                    const st = await fetch('/api/collector/seasons/status').then(x => x.json());
+                    el.textContent = `[${st.status}] ${st.atual || ''} | +${st.adicionados || 0} na fila | dup: ${st.pulados_existentes || 0} | sem fonte: ${st.pulados_sem_fonte || 0}`;
+                    if (st.status === 'done' || st.status === 'error' || st.status === 'idle') {
+                        clearInterval(frostPollTimer);
+                        frostPollTimer = null;
+                        if (st.status === 'done') atualizarFilaEBiblioteca();
+                    }
+                } catch (e) {}
+            }, 2000);
         }
 
         function alternarCamposNextcloud() {
@@ -1228,6 +1715,54 @@ async def handle_web_app(request):
                     mudarAba('queue');
                 } else {
                     showToast(`❌ ${res.message || 'Erro ao adicionar via Nextcloud'}`, 'error');
+                }
+            } catch (e) {
+                showToast(`❌ Erro de rede: ${e}`, 'error');
+            } finally {
+                btn.disabled = false;
+                btn.innerHTML = textoOriginal;
+            }
+        }
+
+        async function enviarLoteTemporada() {
+            const tmdbId = document.getElementById('batch-tmdb-id').value.trim();
+            const titulo = document.getElementById('batch-titulo').value.trim();
+            const season = document.getElementById('batch-season').value.trim();
+            const qualidade = document.getElementById('batch-qualidade').value.trim() || '1080p FHD (DUBLADO 🇧🇷) [Nextcloud]';
+            const linhas = document.getElementById('batch-linhas').value;
+
+            if (!linhas.trim()) {
+                return showToast('Cole ao menos uma linha com episódio e URL!', 'warning');
+            }
+            if (!tmdbId && !titulo) {
+                return showToast('Informe o TMDB ID ou o Título da série!', 'warning');
+            }
+
+            const btn = document.getElementById('btn-enviar-lote-temporada');
+            const textoOriginal = btn.innerHTML;
+            btn.disabled = true;
+            btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Catalogando...';
+
+            try {
+                const res = await fetch('/api/season/import-batch', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        tmdb_id: tmdbId,
+                        titulo,
+                        season,
+                        qualidade,
+                        linhas
+                    })
+                }).then(r => r.json());
+
+                if (res.success) {
+                    showToast(`✅ ${res.message}`, 'success');
+                    document.getElementById('batch-linhas').value = '';
+                    filtrarFila('active');
+                    mudarAba('queue');
+                } else {
+                    showToast(`❌ ${res.message || 'Erro ao catalogar temporada'}`, 'error');
                 }
             } catch (e) {
                 showToast(`❌ Erro de rede: ${e}`, 'error');
@@ -1338,6 +1873,7 @@ async def handle_web_app(request):
             if (activeBtn) activeBtn.className = 'px-4 py-2 rounded-xl font-bold transition bg-blue-600 text-white shadow-lg shadow-blue-500/20';
 
             if (t === 'search') carregarDashboardHome();
+            if (t === 'nextcloud') carregarFrostStream();
             if (t === 'queue' || t === 'library') {
                 atualizarFilaEBiblioteca();
             }
@@ -1455,7 +1991,7 @@ async def handle_web_app(request):
                 const tit = item.title || item.name;
                 const ano = (item.release_date || item.first_air_date || '0000').substring(0,4);
                 const poster = item.poster_path ? `https://image.tmdb.org/t/p/w500${item.poster_path}` : 'https://via.placeholder.com/300x450?text=Sem+Capa';
-                
+
                 let badge = '';
                 if (tipo === 'tv') {
                     badge = renderBadgeSerie(item.estado_serie, item.novos_disponiveis || 0);
@@ -1498,7 +2034,7 @@ async def handle_web_app(request):
             const tit = media.title || media.name;
             const ano = (media.release_date || media.first_air_date || '0000').substring(0,4);
             const poster = media.poster_path ? `https://image.tmdb.org/t/p/w500${media.poster_path}` : 'https://via.placeholder.com/300x450?text=Sem+Capa';
-            
+
             let statusBadge = '';
             if (tipo === 'tv') {
                 statusBadge = renderBadgeSerie(media.estado_serie, media.novos_disponiveis || 0);
@@ -1537,7 +2073,7 @@ async def handle_web_app(request):
         function carregarTemporadas(seasons) {
             let tabsHtml = '';
             const validSeasons = seasons.filter(s => s.season_number > 0);
-            
+
             validSeasons.forEach((s, idx) => {
                 const active = idx === 0 ? 'bg-sky-600 text-white' : 'bg-slate-800 text-slate-400 hover:bg-slate-700';
                 tabsHtml += `<button type="button" onclick="selecionarTemporada(${s.season_number}, this)" class="season-btn ${active} px-4 py-2 rounded-xl font-bold text-xs whitespace-nowrap transition">Temporada ${s.season_number}</button>`;
@@ -1559,7 +2095,7 @@ async def handle_web_app(request):
         async function carregarEpisodios(seasonNum) {
             currentSelectedSeason = seasonNum;
             document.getElementById('episodes-grid').innerHTML = '<div class="col-span-2 text-center py-8 text-sky-400 font-bold"><i class="fa-solid fa-spinner fa-spin mr-2"></i>Carregando episódios...</div>';
-            
+
             const episodes = await fetch(`/api/episodes?tmdb_id=${currentDetailMedia.tmdbId}&season=${seasonNum}`).then(r => r.json());
 
             let html = '';
@@ -1594,7 +2130,7 @@ async def handle_web_app(request):
             if(!currentDetailMedia || currentDetailMedia.tipo !== 'tv') return;
             const seasonNum = currentSelectedSeason;
             const btn = document.getElementById('btn-download-season');
-            
+
             const originalText = btn.innerHTML;
             btn.disabled = true;
             btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-2"></i>Adicionando episódios à fila...';
@@ -1973,6 +2509,7 @@ async def handle_web_app(request):
 
         document.addEventListener('DOMContentLoaded', () => {
             carregarDashboardHome();
+            carregarFrostStream();
             monitorarNotificacoesFila();
         });
 
@@ -1990,9 +2527,16 @@ async def handle_web_app(request):
     return web.Response(text=html, content_type="text/html")
 
 
+# ==============================================================================
+# 8. INICIALIZAÇÃO DO SERVIDOR HTTP
+# ==============================================================================
 async def iniciar_servidor():
-    await client.start(bot_token=Config.TELEGRAM_TOKEN)
-    logger.info("🤖 Sessão do Telethon iniciada no servidor HTTP.")
+    init_db()
+    if Config.TELEGRAM_TOKEN:
+        await client.start(bot_token=Config.TELEGRAM_TOKEN)
+        logger.info("🤖 Sessão do Telethon iniciada no servidor HTTP.")
+    else:
+        logger.warning("⚠️ TELEGRAM_TOKEN não configurado; iniciando servidor HTTP sem autenticação de bot.")
 
     asyncio.create_task(worker_fila_processamento())
 
@@ -2001,12 +2545,18 @@ async def iniciar_servidor():
     app.router.add_route("*", "/stream/{media_id}", handle_stream)
     app.router.add_get("/web", handle_web_app)
 
+    app.router.add_get("/api/addon/froststream", api_get_froststream)
+    app.router.add_post("/api/addon/froststream", api_set_froststream)
+    app.router.add_post("/api/collector/seasons", api_collector_seasons)
+    app.router.add_get("/api/collector/seasons/status", api_collector_seasons_status)
+
     app.router.add_get("/api/search", api_search)
     app.router.add_get("/api/details", api_details)
     app.router.add_get("/api/episodes", api_episodes)
     app.router.add_get("/api/sources", api_sources)
     app.router.add_post("/api/queue/add", api_add_queue)
     app.router.add_post("/api/nextcloud/add", api_nextcloud_add)
+    app.router.add_post("/api/season/import-batch", api_season_import_batch)
     app.router.add_post("/api/queue/add_season", api_add_season_queue)
     app.router.add_post("/api/queue/toggle_pause", api_toggle_queue_pause)
     app.router.add_get("/api/queue", api_get_queue)

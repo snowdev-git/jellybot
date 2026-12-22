@@ -6,21 +6,27 @@ import math
 import asyncio
 import requests
 import aiohttp
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlparse, urlunparse, urljoin, quote
 from telethon import helpers
 from telethon.tl.functions.upload import SaveBigFilePartRequest
 from telethon.tl.types import InputFileBig
 
 from config import Config
 from logger import logger
-from database import salvar_midia, carregar_indexadores
+from database import (
+    salvar_midia,
+    carregar_indexadores,
+    obter_config,
+    adicionar_a_fila,
+    media_existe_ou_na_fila,
+)
 from telegram_client import client
 
 LIMITE_PARTE_BYTES = int(1.8 * 1024 * 1024 * 1024)
 
 VIDEO_MAGIC_BYTES = [
     b'\x00\x00\x00\x18ftyp', b'\x00\x00\x00\x20ftyp', b'\x00\x00\x00\x1cftyp',
-    b'\x1a\x45\xdf\xa3', b'RIFF'
+    b'\x00\x00\x00\x14ftyp', b'\x1a\x45\xdf\xa3', b'RIFF'
 ]
 
 HEADERS_BROWSER = {
@@ -66,26 +72,80 @@ def _criar_connector(url: str) -> aiohttp.TCPConnector:
 
 def normalizar_url_base_addon(url_base: str) -> str:
     u = str(url_base or "").strip()
+    if not u:
+        return ""
+    if u.startswith("stremio://"):
+        u = "https://" + u[len("stremio://"):]
     if u.endswith("/manifest.json"):
         u = u[:-len("/manifest.json")]
+    if u.endswith("/configure"):
+        u = u[:-len("/configure")]
     return u.rstrip("/")
 
 
+def obter_url_froststream_ativa() -> str:
+    salva = normalizar_url_base_addon(obter_config("froststream_url", "") or "")
+    if salva:
+        return salva
+    return normalizar_url_base_addon(Config.FROSTSTREAM_URL)
+
+
+def parse_intervalo_temporadas(texto_raw) -> list:
+    if isinstance(texto_raw, list):
+        nums = [max(1, int(x)) for x in texto_raw if str(x).strip().isdigit()]
+        return sorted(set(nums)) or [1]
+
+    txt = str(texto_raw or "").strip()
+    if not txt:
+        return [1]
+
+    m = re.match(r"^\s*(\d+)\s*(?:-|\.\.|a|até|to)\s*(\d+)\s*$", txt, flags=re.IGNORECASE)
+    if m:
+        inicio, fim = max(1, int(m.group(1))), max(1, int(m.group(2)))
+        if fim < inicio:
+            inicio, fim = fim, inicio
+        return list(range(inicio, fim + 1))
+
+    nums = [max(1, int(n)) for n in re.findall(r"\d+", txt)]
+    if len(nums) >= 2 and ("-" in txt or "a" in txt.lower() or "até" in txt.lower()):
+        inicio, fim = nums[0], nums[1]
+        if fim < inicio:
+            inicio, fim = fim, inicio
+        return list(range(inicio, fim + 1))
+
+    return sorted(set(nums)) or [1]
+
+
+def e_dublado_texto(texto: str) -> bool:
+    t = str(texto or "").upper()
+    if "LEGENDADO" in t and not any(k in t for k in ("DUBLADO", "PORTUGU", "PT-BR", "PT/BR", "PTBR", "🇧🇷")):
+        return False
+    padroes_pt = [
+        r"\bDUBLADO\b", r"\bDUB\b", r"\bPORTUGU[EÊ]S\b",
+        r"\bPT-BR\b", r"\bPT/BR\b", r"\bPTBR\b",
+        r"🇧🇷\s*DUBLADO", r"🌐\s*PORTUGU",
+    ]
+    return any(re.search(p, t) for p in padroes_pt)
+
+
 def extrair_info_stream(s: dict) -> str:
-    title = str(s.get("title", ""))
-    name = str(s.get("name", ""))
-    desc = str(s.get("description", ""))
+    title = str(s.get("title", "") or "")
+    name = str(s.get("name", "") or "")
+    desc = str(s.get("description", "") or "")
     texto_full = f"{title} {name} {desc}".lower()
 
-    is_dub = any(termo in texto_full for termo in [
-        "dub", "dublado", "dual", "pt-br", "ptbr", "br", "português", "portugues", "nacional", "multi"
+    tem_pt = any(termo in texto_full for termo in [
+        "português", "portugues", "pt-br", "pt/br", "ptbr",
+        "dub", "dublado", "dual", "nacional", "🇧🇷"
     ])
+    apenas_leg = ("legendado" in texto_full or "subtitled" in texto_full) and not tem_pt
 
-    if "legendado" in texto_full or "subtitled" in texto_full:
-        if not ("dub" in texto_full or "dual" in texto_full):
-            is_dub = False
-
-    audio = "DUBLADO 🇧🇷" if is_dub else "LEGENDADO 🔤"
+    if tem_pt:
+        audio = "DUBLADO 🇧🇷"
+    elif apenas_leg:
+        audio = "LEGENDADO 🔤"
+    else:
+        audio = "ORIGINAL 🌐"
 
     if "4k" in texto_full or "2160p" in texto_full:
         qualidade = "4K 🌟"
@@ -97,7 +157,7 @@ def extrair_info_stream(s: dict) -> str:
         qualidade = "1080p FHD 🎬"
 
     servidor = ""
-    for srv in ["astra", "neon", "carbon", "azure", "fast", "s3", "torrentio", "myembed", "prism", "nower"]:
+    for srv in ["azure", "argon", "froststream", "astra", "neon", "carbon", "fast", "s3", "torrentio", "myembed", "prism", "nower"]:
         if srv in texto_full:
             servidor = f" [{srv.capitalize()}]"
             break
@@ -122,33 +182,54 @@ async def resolver_url_direta_async(url_original: str, headers_extra: dict = Non
     if not url_original:
         return url_original
 
-    url_preparada = normalizar_url_nextcloud(url_original)
+    url_atual = normalizar_url_nextcloud(str(url_original).strip())
 
-    if "urltech.gy" in url_preparada:
-        match = re.search(r'/(\d+\.mp4)', url_preparada)
+    if "urltech.gy" in url_atual:
+        match = re.search(r'/(\d+\.mp4)', url_atual)
         if match:
             id_mp4 = match.group(1)
             url_s3 = f"http://89.222.120.130:34871/s3v3/0-uncategorized/{id_mp4}"
-            logger.info(f"⚡ Bypass aplicado: {url_preparada} -> {url_s3}")
+            logger.info(f"⚡ Bypass aplicado: {url_atual} -> {url_s3}")
             return url_s3
 
-    if "89.222.120.130" in url_preparada:
-        return url_preparada
+    if "89.222.120.130" in url_atual:
+        return url_atual
 
     headers = montar_headers_stream(headers_extra)
 
     try:
-        timeout = aiohttp.ClientTimeout(total=15, connect=8)
-        async with aiohttp.ClientSession(headers=headers, timeout=timeout, connector=_criar_connector(url_preparada)) as session:
-            async with session.get(url_preparada, allow_redirects=False) as r_redir:
-                if r_redir.status in (301, 302, 303, 307, 308) and r_redir.headers.get("Location"):
-                    destino = r_redir.headers["Location"]
-                    logger.info(f"↪️ Redirect resolvido ({r_redir.status}): {destino}")
-                    return destino
+        timeout = aiohttp.ClientTimeout(total=18, connect=8)
+        async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
+            for _ in range(6):
+                async with session.get(
+                    url_atual,
+                    allow_redirects=False,
+                    ssl=False if _precisa_ignorar_ssl(url_atual) else True
+                ) as r_redir:
+                    if r_redir.status in (301, 302, 303, 307, 308):
+                        loc = (r_redir.headers.get("Location") or "").strip()
+                        if not loc:
+                            break
+                        prox = urljoin(url_atual, loc)
+                        logger.info(f"↪️ Redirect resolvido ({r_redir.status}): {url_atual} -> {prox}")
+                        url_atual = prox
+                        continue
+
+                    if r_redir.status >= 400:
+                        logger.warning(f"⚠️ URL retornou HTTP {r_redir.status} na resolução: {url_atual}")
+                        break
+
+                    ctype = (r_redir.headers.get("Content-Type") or "").lower()
+                    if "text/html" in ctype:
+                        trecho = (await r_redir.text())[:400].lower()
+                        if any(p in trecho for p in ["shield", "acesso negado", "transmissão protegida", "<html"]):
+                            logger.warning(f"⚠️ Página HTML/Shield detectada em: {url_atual}")
+                            return ""
+                    break
     except Exception as e:
         logger.warning(f"⚠️ Resolução de URL padrão mantida: {e}")
 
-    return url_preparada
+    return url_atual
 
 
 def ordenar_fontes(resultados: list) -> list:
@@ -159,11 +240,18 @@ def ordenar_fontes(resultados: list) -> list:
         url = str(fonte.get("url", "") or "").lower()
         texto = f"{idx} {qualidade} {url}"
 
+        if any(t in texto for t in ["dublado", "português", "portugues", "pt-br", "ptbr", "🇧🇷"]):
+            score += 200
+        elif "legendado" in texto and "dublado" not in texto:
+            score -= 60
+
         if "froststream" in texto or "frost" in idx:
             score += 100
 
         if "azure" in texto:
-            score += 50
+            score += 65
+        elif "argon" in texto:
+            score += 60
         elif "neon" in texto:
             score += 35
         elif "carbon" in texto:
@@ -172,9 +260,9 @@ def ordenar_fontes(resultados: list) -> list:
             score += 10
 
         if "1080p" in qualidade or "fhd" in qualidade:
-            score += 5
+            score += 8
         elif "720p" in qualidade:
-            score += 2
+            score += 4
 
         return score
 
@@ -193,17 +281,22 @@ async def consultar_indexador_unico(session: aiohttp.ClientSession, idx: dict, t
     )
     resultados_idx = []
     try:
-        timeout = aiohttp.ClientTimeout(total=7.0, connect=4.0)
+        timeout = aiohttp.ClientTimeout(total=8.0, connect=4.0)
         async with session.get(url, timeout=timeout) as res:
             if res.status == 200:
                 data = await res.json(content_type=None)
-                streams = data.get("streams", [])
+                if isinstance(data, dict) and data.get("error"):
+                    logger.warning(f"⚠️ Indexador '{idx.get('nome', 'Addon')}' retornou erro: {data.get('error')}")
+                    return []
+                streams = data.get("streams", []) if isinstance(data, dict) else []
                 for s in streams:
+                    if not isinstance(s, dict):
+                        continue
                     url_stream = s.get("url")
                     if isinstance(url_stream, str) and url_stream.startswith("http"):
                         qualidade_info = extrair_info_stream(s)
                         item_fonte = {
-                            "indexador": idx["nome"],
+                            "indexador": idx.get("nome", "Addon"),
                             "qualidade": qualidade_info,
                             "url": url_stream
                         }
@@ -211,26 +304,23 @@ async def consultar_indexador_unico(session: aiohttp.ClientSession, idx: dict, t
                             item_fonte["headers"] = s["headers"]
                         resultados_idx.append(item_fonte)
             else:
-                logger.warning(f"⚠️ Indexador '{idx['nome']}' retornou HTTP {res.status}")
+                logger.warning(f"⚠️ Indexador '{idx.get('nome', 'Addon')}' retornou HTTP {res.status}")
     except Exception as e:
-        logger.warning(f"⚠️ Indexador '{idx['nome']}' ignorado/timeout: {e}")
+        logger.warning(f"⚠️ Indexador '{idx.get('nome', 'Addon')}' ignorado/timeout: {e}")
 
     return resultados_idx
 
 
 async def buscar_fontes_indexadores(tipo: str, imdb_id: str, season: int = None, episode: int = None):
     indexadores = list(carregar_indexadores() or [])
+    url_frost = obter_url_froststream_ativa()
 
-    url_frost = "https://froststream.cloutteam.com/usr_a48cee213ab294d6aa0f"
-    ja_tem_frost = any(
-        "frost" in str(idx.get("nome", "")).lower() or "froststream" in str(idx.get("url", "")).lower()
-        for idx in indexadores
-    )
-    if not ja_tem_frost:
-        indexadores.append({
-            "nome": "FrostStream",
-            "url": url_frost
-        })
+    if url_frost:
+        indexadores = [
+            i for i in indexadores
+            if "frost" not in str(i.get("nome", "")).lower() and "froststream" not in str(i.get("url", "")).lower()
+        ]
+        indexadores.append({"nome": "FrostStream", "url": url_frost})
 
     if not indexadores:
         return []
@@ -242,11 +332,136 @@ async def buscar_fontes_indexadores(tipo: str, imdb_id: str, season: int = None,
             for idx in indexadores
         ]
         respostas = await asyncio.gather(*tarefas)
-
         for lista_fonte in respostas:
             resultados.extend(lista_fonte)
 
     return ordenar_fontes(resultados)
+
+
+async def coletar_e_enfileirar_temporadas_async(
+    tmdb_id: str,
+    temporadas_raw,
+    ep_inicio: int = 1,
+    apenas_dublado: bool = True,
+    addon_url_override: str = "",
+    progress_cb=None,
+) -> dict:
+    if not Config.TMDB_API_KEY:
+        raise RuntimeError("TMDB_API_KEY não configurada no servidor.")
+
+    base_addon = normalizar_url_base_addon(addon_url_override) or obter_url_froststream_ativa()
+    if not base_addon:
+        raise RuntimeError("Link do FrostStream não configurado.")
+
+    temporadas = parse_intervalo_temporadas(temporadas_raw)
+    ep_inicio = max(1, int(ep_inicio or 1))
+
+    async with aiohttp.ClientSession(headers=HEADERS_BROWSER) as session:
+        url_tv = (
+            f"https://api.themoviedb.org/3/tv/{quote(str(tmdb_id))}"
+            f"?api_key={quote(Config.TMDB_API_KEY)}&language=pt-BR&append_to_response=external_ids"
+        )
+        async with session.get(url_tv, timeout=aiohttp.ClientTimeout(total=12)) as r_tv:
+            if r_tv.status != 200:
+                raise RuntimeError(f"Falha ao consultar série no TMDB (HTTP {r_tv.status}).")
+            detalhes = await r_tv.json()
+
+        titulo = limpar_nome(detalhes.get("name") or f"Serie {tmdb_id}") or f"Serie {tmdb_id}"
+        ano = str(detalhes.get("first_air_date") or "0000")[:4] or "0000"
+        imdb_id = str((detalhes.get("external_ids") or {}).get("imdb_id") or "").strip()
+        if not imdb_id:
+            raise RuntimeError(f"TMDB não retornou IMDb ID para '{titulo}'.")
+
+        adicionados = 0
+        pulados_existentes = 0
+        pulados_sem_fonte = 0
+        erros = []
+
+        for season in temporadas:
+            url_s = (
+                f"https://api.themoviedb.org/3/tv/{quote(str(tmdb_id))}/season/{int(season)}"
+                f"?api_key={quote(Config.TMDB_API_KEY)}&language=pt-BR"
+            )
+            episodios = []
+            try:
+                async with session.get(url_s, timeout=aiohttp.ClientTimeout(total=12)) as r_s:
+                    if r_s.status == 200:
+                        s_json = await r_s.json()
+                        episodios = s_json.get("episodes") or []
+            except Exception as e:
+                erros.append(f"T{season:02d}: {e}")
+
+            for ep in episodios:
+                ep_num = int(ep.get("episode_number", 0))
+                if ep_num < ep_inicio:
+                    continue
+
+                media_id = f"tv_{tmdb_id}_s{season:02d}e{ep_num:02d}"
+                if media_existe_ou_na_fila(media_id):
+                    pulados_existentes += 1
+                    continue
+
+                if progress_cb:
+                    progress_cb(f"{titulo} S{season:02d}E{ep_num:02d}")
+
+                try:
+                    fontes = await consultar_indexador_unico(
+                        session,
+                        {"nome": "FrostStream", "url": base_addon},
+                        "series",
+                        imdb_id,
+                        season,
+                        ep_num,
+                    )
+                    fontes = ordenar_fontes(fontes)
+                    if apenas_dublado:
+                        candidatos = [f for f in fontes if e_dublado_texto(f.get("qualidade", ""))]
+                    else:
+                        candidatos = fontes
+
+                    if not candidatos:
+                        pulados_sem_fonte += 1
+                        continue
+
+                    escolhido = candidatos[0]
+                    url_primaria = escolhido["url"]
+                    url_resolvida = await resolver_url_direta_async(url_primaria, escolhido.get("headers"))
+                    url_final = url_resolvida or url_primaria
+
+                    tmdb_info_ep = {
+                        **detalhes,
+                        "id": str(tmdb_id),
+                        "name": titulo,
+                        "season_number": season,
+                        "episode_number": ep_num,
+                    }
+                    if escolhido.get("headers"):
+                        tmdb_info_ep["headers_extra"] = escolhido["headers"]
+
+                    adicionar_a_fila(
+                        media_id=media_id,
+                        tipo="series",
+                        tmdb_id=str(tmdb_id),
+                        titulo=f"{titulo} S{season:02d}E{ep_num:02d}",
+                        ano=ano,
+                        qualidade=escolhido["qualidade"],
+                        url_fonte=url_final,
+                        tmdb_info=tmdb_info_ep,
+                    )
+                    adicionados += 1
+                    await asyncio.sleep(0.35)
+                except Exception as e:
+                    erros.append(f"S{season:02d}E{ep_num:02d}: {e}")
+
+    return {
+        "titulo": titulo,
+        "tmdb_id": str(tmdb_id),
+        "temporadas": temporadas,
+        "adicionados": adicionados,
+        "pulados_existentes": pulados_existentes,
+        "pulados_sem_fonte": pulados_sem_fonte,
+        "erros": erros,
+    }
 
 
 async def _tentar_fonte_alternativa_vps(url_atual: str, tipo: str, tmdb_info: dict):
@@ -309,7 +524,6 @@ async def dividir_arquivo_binario_async(caminho_arquivo: str, tamanho_max_bytes:
             with open(caminho_parte, 'wb') as f_out:
                 f_out.write(chunk_data)
             partes_criadas.append(caminho_parte)
-            logger.info(f"🧩 Bloco binário {parte_idx} criado ({len(chunk_data) / (1024**2):.1f} MB)")
             parte_idx += 1
             await asyncio.sleep(0)
 
@@ -383,12 +597,20 @@ async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict,
         pasta_dest = os.path.join(Config.PASTA_MEDIA, "SERIES", nome_limpo, f"Season {season_num:02d}")
 
     os.makedirs(pasta_dest, exist_ok=True)
+    caminho_strm = os.path.join(pasta_dest, f"{nome_base}.strm")
+    if os.path.exists(caminho_strm) and os.path.getsize(caminho_strm) > 0:
+        logger.info(f"⏭️ {nome_base} já possui .strm ativo, ignorando reprocessamento.")
+        return True, nome_base, caminho_strm
+
     caminho_temp = os.path.join(pasta_dest, f"{nome_base}_temp.mp4")
     partes_divididas = []
 
     try:
-        url_final = await resolver_url_direta_async(url_fonte, headers_extra=headers_extra)
-        headers_download = montar_headers_stream(headers_extra)
+        headers_efetivos = headers_extra or (tmdb_info.get("headers_extra") if isinstance(tmdb_info, dict) else None)
+        url_final = await resolver_url_direta_async(url_fonte, headers_extra=headers_efetivos)
+        if not url_final:
+            raise ValueError("URL de origem indisponível ou bloqueada após resolução.")
+        headers_download = montar_headers_stream(headers_efetivos)
 
         logger.info(f"⏳ A iniciar download temporário assíncrono: {nome_base}")
         if progress_callback:
@@ -405,9 +627,8 @@ async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict,
                 resp_ctx = session.get(url_final, allow_redirects=True)
                 r = await resp_ctx.__aenter__()
 
-                if r.status == 403 and "/s/" not in url_final:
+                if r.status in (401, 403) and "/s/" not in url_final:
                     await resp_ctx.__aexit__(None, None, None)
-                    logger.warning(f"⚠️ HTTP 403 no link de origem para {nome_base}. Tentando resolver fonte nova direto na VPS...")
                     alt_url, alt_headers = await _tentar_fonte_alternativa_vps(url_final, tipo, tmdb_info or {})
                     if alt_url:
                         url_final = await resolver_url_direta_async(alt_url, headers_extra=alt_headers)
@@ -449,7 +670,6 @@ async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict,
 
                                 downloaded_bytes += len(chunk)
                                 f.write(chunk)
-
                                 await asyncio.sleep(0)
 
                                 now = time.time()
@@ -457,24 +677,17 @@ async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict,
                                     elapsed = now - dl_start_time
                                     speed = (downloaded_bytes / (1024 * 1024)) / elapsed if elapsed > 0 else 0
                                     dl_mb = downloaded_bytes / (1024 * 1024)
-
                                     if total_bytes > 0:
                                         total_mb = total_bytes / (1024 * 1024)
                                         pct = (downloaded_bytes / total_bytes) * 100
-                                        logger.info(f"[{nome_base}] ⬇️ Download: {dl_mb:.1f}/{total_mb:.1f} MB ({pct:.1f}%) - {speed:.2f} MB/s")
-
                                         if progress_callback and (now - last_dl_tg_time >= 5.0):
-                                            progress_callback(f"⏳ **A transferir mídia para o servidor...**\n📊 `{pct:.1f}%` ({dl_mb:.1f}/{total_mb:.1f} MB) à `{speed:.1f} MB/s`")
+                                            progress_callback(f"⏳ **A transferir mídia...**\n📊 `{pct:.1f}%` ({dl_mb:.1f}/{total_mb:.1f} MB) à `{speed:.1f} MB/s`")
                                             last_dl_tg_time = now
-                                    else:
-                                        logger.info(f"[{nome_base}] ⬇️ Download: {dl_mb:.1f} MB baixados - {speed:.2f} MB/s")
-
                                     last_dl_log_time = now
                 finally:
                     await resp_ctx.__aexit__(None, None, None)
             finally:
                 await session.close()
-
         except Exception as err:
             raise ValueError(f"Falha na conexão de download assíncrono: {err}")
 
@@ -482,10 +695,6 @@ async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict,
             raise ValueError("O ficheiro baixado é demasiado pequeno ou ficou incompleto.")
 
         partes_divididas = await dividir_arquivo_binario_async(caminho_temp, LIMITE_PARTE_BYTES)
-
-        logger.info(f"🚀 A iniciar upload acelerado ({len(partes_divididas)} bloco(s)) para o Telegram: {nome_base}")
-        if progress_callback:
-            progress_callback(f"🚀 **A guardar no Telegram Storage ({len(partes_divididas)} bloco(s))...**")
 
         titulo = tmdb_info.get('title') or tmdb_info.get('name') or nome_base
         data_rel = tmdb_info.get('release_date') or tmdb_info.get('first_air_date') or 'N/A'
@@ -495,54 +704,19 @@ async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict,
         sinopse_corta = sinopse[:220] + "..." if len(sinopse) > 220 else sinopse
 
         msg_ids_salvos = []
-
         for idx_p, arq_parte in enumerate(partes_divididas):
             tag_parte = f" (Bloco {idx_p+1}/{len(partes_divididas)})" if len(partes_divididas) > 1 else ""
             legenda = (
                 f"🎬 **{titulo}**{tag_parte}\n"
                 f"📅 **Ano:** {ano} | 🌟 **Nota:** {nota}/10\n"
                 f"🎧 **Qualidade:** {qualidade}\n\n"
-                f"📝 **Sinopse:** {sinopse_corta}\n\n"
-                f"📌 _Ficheiro hospedado permanentemente para o Jellyfin._"
+                f"📝 **Sinopse:** {sinopse_corta}"
             )
-
-            last_up_log_time = [time.time()]
-            last_up_tg_time = [time.time()]
-            up_start_time = time.time()
-
-            def upload_progress(current, total):
-                now = time.time()
-                if now - last_up_log_time[0] >= 2.0 or current == total:
-                    elapsed = now - up_start_time
-                    speed = (current / (1024 * 1024)) / elapsed if elapsed > 0 else 0
-                    up_mb = current / (1024 * 1024)
-                    total_mb = total / (1024 * 1024)
-                    pct = (current / total) * 100 if total > 0 else 0
-
-                    logger.info(f"[{nome_base}{tag_parte}] ⚡ Upload Paralelo: {up_mb:.1f}/{total_mb:.1f} MB ({pct:.1f}%) - {speed:.2f} MB/s")
-                    last_up_log_time[0] = now
-
-                    if progress_callback and (now - last_up_tg_time[0] >= 5.0 or current == total):
-                        progress_callback(f"🚀 **A guardar no Telegram Storage{tag_parte}...**\n📊 `{pct:.1f}%` ({up_mb:.1f}/{total_mb:.1f} MB) à `{speed:.1f} MB/s`")
-                        last_up_tg_time[0] = now
-
-            handle_arquivo = await upload_paralelo_telegram(
-                arq_parte,
-                progress_callback=upload_progress,
-                max_workers=6
-            )
-            msg = await client.send_file(
-                Config.CANAL_STORAGE_ID,
-                handle_arquivo,
-                caption=legenda,
-                parse_mode='md'
-            )
+            handle_arquivo = await upload_paralelo_telegram(arq_parte, max_workers=6)
+            msg = await client.send_file(Config.CANAL_STORAGE_ID, handle_arquivo, caption=legenda, parse_mode='md')
             msg_ids_salvos.append(str(msg.id))
 
-        str_msg_ids = ",".join(msg_ids_salvos)
-
         url_stream = f"http://{Config.IP_SERVIDOR}:{Config.PORTA_STREAM_LOCAL}/stream/{media_id}"
-        caminho_strm = os.path.join(pasta_dest, f"{nome_base}.strm")
         with open(caminho_strm, "w", encoding="utf-8") as f:
             f.write(url_stream + "\n")
 
@@ -553,19 +727,16 @@ async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict,
             titulo=titulo,
             ano=ano,
             qualidade=qualidade,
-            msg_id_telegram=str_msg_ids,
+            msg_id_telegram=",".join(msg_ids_salvos),
             caminho_strm=caminho_strm,
             status='COMPLETED'
         )
-
         await atualizar_jellyfin_async()
-        logger.info(f"🎉 Mídia {nome_base} hospedada ({len(msg_ids_salvos)} bloco(s)) e indexada com sucesso!")
         return True, nome_base, caminho_strm
 
     except Exception as e:
         logger.error(f"❌ Falha ao processar mídia {nome_base}: {e}")
         return False, str(e), None
-
     finally:
         if os.path.exists(caminho_temp):
             try:

@@ -6,11 +6,15 @@ import urllib.parse
 import urllib.request
 
 ARQUIVO_SAIDA = "links_stremio.json"
+ENV_FILE = ".env"
+INDEXADORES_FILE = "indexadores_coletor.json"
+
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "3755e8749d79c3d9b395e2041c281a52").strip()
-ADDON_BASE_URL = os.environ.get(
-    "ADDON_BASE_URL",
-    "https://froststream.cloutteam.com/usr_a48cee213ab294d6aa0f"
-).rstrip("/")
+
+FROSTSTREAM_PADRAO = "https://froststream.cloutteam.com/usr_a48cee213ab294d6aa0f/manifest.json"
+FENIXFLIX_PADRAO = os.environ.get("FENIXFLIX_ADDON_URL", "").strip()
+CONFIGURE_URL_PADRAO = "https://froststream.cloutteam.com/configure"
+
 VPS_IMPORT_URL = os.environ.get(
     "VPS_IMPORT_URL",
     "http://147.15.81.69:8081/api/import-links"
@@ -20,6 +24,115 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
     "Accept": "application/json,text/plain,*/*"
 }
+
+
+def normalizar_url_addon(url_raw: str) -> str:
+    u = str(url_raw or "").strip()
+    if not u:
+        return ""
+    if u.startswith("stremio://"):
+        u = "https://" + u[len("stremio://"):]
+    if u.endswith("/manifest.json"):
+        u = u[:-len("/manifest.json")]
+    if u.endswith("/configure"):
+        u = u[:-len("/configure")]
+    return u.rstrip("/")
+
+
+def carregar_indexadores_salvos() -> list:
+    padrao = [
+        {"nome": "FrostStream", "url": normalizar_url_addon(os.environ.get("ADDON_BASE_URL") or FROSTSTREAM_PADRAO)},
+        {"nome": "FenixFlix", "url": normalizar_url_addon(FENIXFLIX_PADRAO)},
+    ]
+    if os.path.exists(INDEXADORES_FILE):
+        try:
+            with open(INDEXADORES_FILE, "r", encoding="utf-8") as f:
+                dados = json.load(f)
+                if isinstance(dados, list) and dados:
+                    mapa = {item["nome"].lower(): normalizar_url_addon(item.get("url", "")) for item in padrao}
+                    for item in dados:
+                        if isinstance(item, dict) and item.get("nome"):
+                            nome = str(item["nome"]).strip()
+                            url = normalizar_url_addon(item.get("url", ""))
+                            mapa[nome.lower()] = url
+                            if nome.lower() not in ("froststream", "fenixflix"):
+                                padrao.append({"nome": nome, "url": url})
+                    for p in padrao:
+                        if p["nome"].lower() in mapa:
+                            p["url"] = mapa[p["nome"].lower()]
+        except Exception:
+            pass
+    return padrao
+
+
+def salvar_indexadores(indexadores: list):
+    try:
+        with open(INDEXADORES_FILE, "w", encoding="utf-8") as f:
+            json.dump(indexadores, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+    frost = next((normalizar_url_addon(i.get("url", "")) for i in indexadores if str(i.get("nome", "")).lower() == "froststream"), "")
+    fenix = next((normalizar_url_addon(i.get("url", "")) for i in indexadores if str(i.get("nome", "")).lower() == "fenixflix"), "")
+    if frost:
+        os.environ["ADDON_BASE_URL"] = frost
+    if fenix:
+        os.environ["FENIXFLIX_ADDON_URL"] = fenix
+
+    linhas = []
+    if os.path.exists(ENV_FILE):
+        try:
+            with open(ENV_FILE, "r", encoding="utf-8") as f:
+                linhas = f.readlines()
+        except Exception:
+            linhas = []
+
+    pares = {}
+    if frost:
+        pares["ADDON_BASE_URL"] = frost
+    pares["FENIXFLIX_ADDON_URL"] = fenix
+
+    novas_linhas = []
+    chaves_vistas = set()
+    for linha in linhas:
+        chave = linha.split("=", 1)[0].strip() if "=" in linha else ""
+        if chave in pares:
+            novas_linhas.append(f"{chave}={pares[chave]}\n")
+            chaves_vistas.add(chave)
+        else:
+            novas_linhas.append(linha)
+
+    for chave, val in pares.items():
+        if chave not in chaves_vistas:
+            if novas_linhas and not novas_linhas[-1].endswith("\n"):
+                novas_linhas[-1] += "\n"
+            novas_linhas.append(f"{chave}={val}\n")
+
+    try:
+        with open(ENV_FILE, "w", encoding="utf-8") as f:
+            f.writelines(novas_linhas)
+    except Exception:
+        pass
+
+
+def configurar_indexadores() -> list:
+    indexadores = carregar_indexadores_salvos()
+    print(f"\n🔗 Painel FrostStream: {CONFIGURE_URL_PADRAO}")
+
+    for idx in indexadores:
+        nome = idx["nome"]
+        atual = idx.get("url", "")
+        exibicao = f"{atual}/manifest.json" if atual else "(não configurado)"
+        print(f"• {nome}: {exibicao}")
+        digitado = input(f"  Novo link do {nome} (ou Enter para manter): ").strip()
+        if digitado:
+            idx["url"] = normalizar_url_addon(digitado)
+            print(f"  ✅ {nome} atualizado -> {idx['url']}")
+
+    ativos = [i for i in indexadores if i.get("url")]
+    salvar_indexadores(indexadores)
+    print(f"📡 Indexadores ativos ({len(ativos)}): " + (", ".join(i["nome"] for i in ativos) if ativos else "nenhum"))
+    return ativos
 
 
 class LeitorClipboard:
@@ -110,9 +223,11 @@ def e_dublado(texto: str) -> bool:
     return any(re.search(p, t) for p in padroes_pt)
 
 
-def _pontuacao_qualidade(rotulo: str) -> int:
+def _pontuacao_qualidade(rotulo: str, nome_idx: str = "") -> int:
     u = str(rotulo or "").upper()
     score = 0
+    if "fenix" in str(nome_idx or "").lower():
+        score += 10
     if "DUBLADO" in u or "🇧🇷" in u:
         score += 20
     if "PORTUGU" in u or "PT-BR" in u or "PT/BR" in u:
@@ -124,7 +239,7 @@ def _pontuacao_qualidade(rotulo: str) -> int:
     return score
 
 
-def formatar_rotulo_stream(s: dict) -> str:
+def formatar_rotulo_stream(s: dict, nome_idx: str = "") -> str:
     partes = []
     for chave in ("name", "title", "description", "behaviorHints"):
         val = s.get(chave)
@@ -135,15 +250,15 @@ def formatar_rotulo_stream(s: dict) -> str:
         elif val:
             partes.append(str(val).strip())
 
-    # Remove duplicações mantendo ordem
     unicas = []
     for p in partes:
         if p and p not in unicas:
             unicas.append(p)
-    return " | ".join(unicas) if unicas else "1080p FHD (DUBLADO 🇧🇷)"
+    base = " | ".join(unicas) if unicas else "1080p FHD (DUBLADO 🇧🇷)"
+    return f"[{nome_idx}] {base}" if nome_idx else base
 
 
-def escolher_melhor_stream(streams: list, apenas_pt: bool = True):
+def escolher_melhor_stream(streams: list, apenas_pt: bool = True, nome_idx: str = ""):
     if not isinstance(streams, list) or not streams:
         return None
 
@@ -156,19 +271,19 @@ def escolher_melhor_stream(streams: list, apenas_pt: bool = True):
         url = str(s.get("url") or "").strip()
         if not url.startswith("http"):
             continue
-        rotulo = formatar_rotulo_stream(s)
-        item = {"url": url, "rotulo": rotulo}
+        rotulo = formatar_rotulo_stream(s, nome_idx=nome_idx)
+        item = {"url": url, "rotulo": rotulo, "indexador": nome_idx}
         if e_dublado(rotulo):
             candidatos_pt.append(item)
         else:
             outros.append(item)
 
     if candidatos_pt:
-        candidatos_pt.sort(key=lambda x: _pontuacao_qualidade(x["rotulo"]), reverse=True)
+        candidatos_pt.sort(key=lambda x: _pontuacao_qualidade(x["rotulo"], nome_idx), reverse=True)
         return candidatos_pt[0]
 
     if not apenas_pt and outros:
-        outros.sort(key=lambda x: _pontuacao_qualidade(x["rotulo"]), reverse=True)
+        outros.sort(key=lambda x: _pontuacao_qualidade(x["rotulo"], nome_idx), reverse=True)
         return outros[0]
 
     return None
@@ -220,12 +335,34 @@ def extrair_meta_filme(det: dict, fallback_titulo: str = "", fallback_ano: str =
     return titulo_limpo, ano_limpo, imdb_id
 
 
-def buscar_streams_filme_addon(imdb_id: str):
-    if not imdb_id or not ADDON_BASE_URL:
-        return []
-    url = f"{ADDON_BASE_URL}/stream/movie/{urllib.parse.quote(imdb_id)}.json"
-    data = http_get_json(url)
-    return data.get("streams", []) if isinstance(data, dict) else []
+def buscar_streams_filme_em_indexadores(indexadores: list, imdb_id: str, apenas_pt: bool):
+    if not imdb_id or not indexadores:
+        return None
+
+    candidatos = []
+    for idx in indexadores:
+        nome = idx.get("nome") or "Addon"
+        base = normalizar_url_addon(idx.get("url", ""))
+        if not base:
+            continue
+        url = f"{base}/stream/movie/{urllib.parse.quote(imdb_id)}.json"
+        try:
+            data = http_get_json(url)
+            if isinstance(data, dict) and data.get("error"):
+                print(f"⚠️ {nome} retornou erro: {data.get('error')}")
+                continue
+            streams = data.get("streams", []) if isinstance(data, dict) else []
+            escolhido = escolher_melhor_stream(streams, apenas_pt=apenas_pt, nome_idx=nome)
+            if escolhido:
+                candidatos.append(escolhido)
+        except Exception as e:
+            print(f"⚠️ {nome} indisponível ou sem retorno ({e}).")
+
+    if not candidatos:
+        return None
+
+    candidatos.sort(key=lambda x: _pontuacao_qualidade(x["rotulo"], x.get("indexador", "")), reverse=True)
+    return candidatos[0]
 
 
 def escolher_filme():
@@ -289,17 +426,10 @@ def aguardar_link_novo(clip_reader: LeitorClipboard, ultimo_clip: str, urls_salv
         time.sleep(0.4)
 
 
-def resolver_qualidade_e_url(imdb_id: str, clip_reader: LeitorClipboard, ultimo_clip: str, urls_salvas: set, apenas_pt: bool):
-    """Tenta buscar stream no addon e também permite capturar via clipboard do Stremio."""
-    stream_addon = None
-    if imdb_id:
-        try:
-            streams = buscar_streams_filme_addon(imdb_id)
-            stream_addon = escolher_melhor_stream(streams, apenas_pt=apenas_pt)
-            if stream_addon:
-                print(f"🔎 Fonte encontrada no addon: {stream_addon['rotulo']}")
-        except Exception as e:
-            print(f"⚠️ Addon indisponível ou sem retorno direto ({e}).")
+def resolver_qualidade_e_url(indexadores: list, imdb_id: str, clip_reader: LeitorClipboard, ultimo_clip: str, urls_salvas: set, apenas_pt: bool):
+    stream_addon = buscar_streams_filme_em_indexadores(indexadores, imdb_id, apenas_pt=apenas_pt)
+    if stream_addon:
+        print(f"🔎 Fonte encontrada: {stream_addon['rotulo']}")
 
     modo = input("Usar (1) Link do Clipboard do Stremio ou (2) Link direto do Addon? [1]: ").strip() or "1"
     if modo == "2" and stream_addon:
@@ -325,6 +455,7 @@ def enviar_para_vps(dados: dict):
 
 def main():
     print("=== COLETOR COMPLETO DE FILMES -> JELLYBOT ===")
+    indexadores = configurar_indexadores()
     apenas_pt = (input("Priorizar/exigir Dublado ou Português no addon? (s/n) [s]: ").strip().lower() or "s") == "s"
 
     dados = carregar_json_existente()
@@ -352,6 +483,7 @@ def main():
                     continue
 
             url_link, qualidade, ultimo_clip = resolver_qualidade_e_url(
+                indexadores=indexadores,
                 imdb_id=imdb_id,
                 clip_reader=clip_reader,
                 ultimo_clip=ultimo_clip,
