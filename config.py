@@ -29,6 +29,10 @@ class Config:
         "FROSTSTREAM_CONFIGURE_URL",
         "https://froststream.cloutteam.com/configure"
     ).strip()
+    FENIXFLIX_URL = os.getenv(
+        "FENIXFLIX_URL",
+        "https://fenixflix.fenixhub.online"
+    ).strip()
 
     IP_SERVIDOR = os.getenv("IP_SERVIDOR", "127.0.0.1").strip()
     PORTA_STREAM_LOCAL = int(os.getenv("PORTA_STREAM_LOCAL") or 8081)

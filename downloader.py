@@ -157,7 +157,7 @@ def extrair_info_stream(s: dict) -> str:
         qualidade = "1080p FHD 🎬"
 
     servidor = ""
-    for srv in ["azure", "argon", "froststream", "astra", "neon", "carbon", "fast", "s3", "torrentio", "myembed", "prism", "nower"]:
+    for srv in ["azure", "argon", "atlas", "fenix", "froststream", "astra", "neon", "carbon", "fast", "s3", "torrentio", "myembed", "prism", "nower"]:
         if srv in texto_full:
             servidor = f" [{srv.capitalize()}]"
             break
@@ -245,13 +245,17 @@ def ordenar_fontes(resultados: list) -> list:
         elif "legendado" in texto and "dublado" not in texto:
             score -= 60
 
-        if "froststream" in texto or "frost" in idx:
-            score += 100
+        if "fenixflix" in texto or "fenix" in idx:
+            score += 150
+        elif "froststream" in texto or "frost" in idx:
+            score += 40
 
         if "azure" in texto:
             score += 65
         elif "argon" in texto:
             score += 60
+        elif "atlas" in texto:
+            score += 50
         elif "neon" in texto:
             score += 35
         elif "carbon" in texto:
@@ -274,6 +278,8 @@ async def consultar_indexador_unico(session: aiohttp.ClientSession, idx: dict, t
     if not base_url:
         return []
 
+    nome_idx = str(idx.get("nome", "Addon") or "Addon")
+    host_idx = urlparse(base_url).netloc or "desconhecido"
     url = (
         f"{base_url}/stream/movie/{imdb_id}.json"
         if tipo == "movie"
@@ -286,7 +292,7 @@ async def consultar_indexador_unico(session: aiohttp.ClientSession, idx: dict, t
             if res.status == 200:
                 data = await res.json(content_type=None)
                 if isinstance(data, dict) and data.get("error"):
-                    logger.warning(f"⚠️ Indexador '{idx.get('nome', 'Addon')}' retornou erro: {data.get('error')}")
+                    logger.warning(f"⚠️ Indexador '{nome_idx}' ({host_idx}) retornou erro: {data.get('error')}")
                     return []
                 streams = data.get("streams", []) if isinstance(data, dict) else []
                 for s in streams:
@@ -296,44 +302,71 @@ async def consultar_indexador_unico(session: aiohttp.ClientSession, idx: dict, t
                     if isinstance(url_stream, str) and url_stream.startswith("http"):
                         qualidade_info = extrair_info_stream(s)
                         item_fonte = {
-                            "indexador": idx.get("nome", "Addon"),
+                            "indexador": nome_idx,
                             "qualidade": qualidade_info,
                             "url": url_stream
                         }
                         if isinstance(s.get("headers"), dict) and s.get("headers"):
                             item_fonte["headers"] = s["headers"]
                         resultados_idx.append(item_fonte)
+                logger.info(f"🔎 [{nome_idx}] ({host_idx}) {len(resultados_idx)} fonte(s) para {imdb_id}")
+            elif res.status in (403, 429, 503):
+                srv = res.headers.get("Server", "")
+                cf_ray = res.headers.get("CF-RAY") or res.headers.get("cf-mitigated")
+                bloqueio = "Cloudflare/WAF" if (cf_ray or "cloudflare" in srv.lower()) else f"HTTP {res.status}"
+                logger.warning(f"🚫 Indexador '{nome_idx}' ({host_idx}) bloqueado/limitado ({bloqueio}, HTTP {res.status}).")
             else:
-                logger.warning(f"⚠️ Indexador '{idx.get('nome', 'Addon')}' retornou HTTP {res.status}")
+                logger.warning(f"⚠️ Indexador '{nome_idx}' ({host_idx}) retornou HTTP {res.status}")
+    except asyncio.TimeoutError:
+        logger.warning(f"⏱️ Indexador '{nome_idx}' ({host_idx}) timeout ao consultar {imdb_id}.")
     except Exception as e:
-        logger.warning(f"⚠️ Indexador '{idx.get('nome', 'Addon')}' ignorado/timeout: {e}")
+        logger.warning(f"⚠️ Indexador '{nome_idx}' ({host_idx}) falha de rede/consulta: {type(e).__name__}: {e}")
 
     return resultados_idx
 
 
 async def buscar_fontes_indexadores(tipo: str, imdb_id: str, season: int = None, episode: int = None):
-    indexadores = list(carregar_indexadores() or [])
-    url_frost = obter_url_froststream_ativa()
+    indexadores_ativos = list(carregar_indexadores() or [])
+    tem_fenix = any(
+        "fenix" in str(i.get("nome", "")).lower() or "fenix" in str(i.get("url", "")).lower()
+        for i in indexadores_ativos
+    )
+    if not tem_fenix and getattr(Config, "FENIXFLIX_URL", ""):
+        indexadores_ativos.insert(0, {"nome": "FenixFlix", "url": Config.FENIXFLIX_URL})
 
-    if url_frost:
-        indexadores = [
-            i for i in indexadores
-            if "frost" not in str(i.get("nome", "")).lower() and "froststream" not in str(i.get("url", "")).lower()
-        ]
-        indexadores.append({"nome": "FrostStream", "url": url_frost})
-
-    if not indexadores:
-        return []
+    indexadores_ativos.sort(
+        key=lambda i: 0 if ("fenix" in str(i.get("nome", "")).lower()) else (2 if "frost" in str(i.get("nome", "")).lower() else 1)
+    )
 
     resultados = []
     async with aiohttp.ClientSession(headers=HEADERS_BROWSER) as session:
-        tarefas = [
-            consultar_indexador_unico(session, idx, tipo, imdb_id, season, episode)
-            for idx in indexadores
-        ]
-        respostas = await asyncio.gather(*tarefas)
-        for lista_fonte in respostas:
-            resultados.extend(lista_fonte)
+        if indexadores_ativos:
+            tarefas = [
+                consultar_indexador_unico(session, idx, tipo, imdb_id, season, episode)
+                for idx in indexadores_ativos
+            ]
+            respostas = await asyncio.gather(*tarefas)
+            for lista_fonte in respostas:
+                resultados.extend(lista_fonte)
+
+        if not resultados:
+            ja_consultou_frost = any(
+                "frost" in str(i.get("nome", "")).lower() or "froststream" in str(i.get("url", "")).lower()
+                for i in indexadores_ativos
+            )
+            url_frost = obter_url_froststream_ativa()
+            if url_frost and not ja_consultou_frost:
+                logger.info("🛟 Nenhuma fonte nos indexadores principais; tentando fallback opcional FrostStream...")
+                resultados.extend(
+                    await consultar_indexador_unico(
+                        session,
+                        {"nome": "FrostStream", "url": url_frost},
+                        tipo,
+                        imdb_id,
+                        season,
+                        episode,
+                    )
+                )
 
     return ordenar_fontes(resultados)
 

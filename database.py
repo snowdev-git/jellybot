@@ -67,10 +67,28 @@ def init_db():
         cursor.execute("SELECT COUNT(*) FROM indexadores")
         if cursor.fetchone()[0] == 0:
             indexadores_padrao = [
-                ("SuperFlix / Torrentio", "https://torrentio.strem.fun"),
-                ("FrostStream", Config.FROSTSTREAM_URL)
+                ("FenixFlix", Config.FENIXFLIX_URL, 1),
+                ("SuperFlix / Torrentio", "https://torrentio.strem.fun", 1),
+                ("FrostStream", Config.FROSTSTREAM_URL, 0),
             ]
-            cursor.executemany("INSERT OR IGNORE INTO indexadores (nome, url) VALUES (?, ?)", indexadores_padrao)
+            cursor.executemany(
+                "INSERT OR IGNORE INTO indexadores (nome, url, ativo) VALUES (?, ?, ?)",
+                indexadores_padrao,
+            )
+        else:
+            cursor.execute(
+                "INSERT OR IGNORE INTO indexadores (nome, url, ativo) VALUES (?, ?, 1)",
+                ("FenixFlix", Config.FENIXFLIX_URL),
+            )
+            cursor.execute(
+                """
+                UPDATE indexadores
+                SET ativo = 1,
+                    url = CASE WHEN url IS NULL OR TRIM(url) = '' THEN ? ELSE url END
+                WHERE LOWER(nome) = 'fenixflix'
+                """,
+                (Config.FENIXFLIX_URL,),
+            )
 
         conn.commit()
     logger.info("💾 Base de dados SQLite, Configurações e Tabela de Fila inicializadas.")
