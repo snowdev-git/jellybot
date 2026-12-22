@@ -230,6 +230,87 @@ def obter_proximo_fila():
         return None
 
 
+def reivindicar_proximo_fila():
+    """Reivindica atomicamente o próximo item PENDING apenas se não houver nenhum PROCESSING."""
+    conn = get_connection()
+    try:
+        conn.isolation_level = None
+        cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        cursor.execute("SELECT COUNT(*) FROM fila WHERE status = 'PROCESSING'")
+        if cursor.fetchone()[0] > 0:
+            cursor.execute("ROLLBACK")
+            return None
+
+        cursor.execute("SELECT * FROM fila WHERE status = 'PENDING' ORDER BY id ASC LIMIT 1")
+        row = cursor.fetchone()
+        if not row:
+            cursor.execute("ROLLBACK")
+            return None
+
+        cursor.execute(
+            "UPDATE fila SET status = 'PROCESSING', progresso_texto = '⏳ Iniciando processamento...', erro_msg = NULL WHERE id = ?",
+            (row["id"],),
+        )
+        cursor.execute("COMMIT")
+        d = dict(row)
+        d["status"] = "PROCESSING"
+        d["tmdb_info"] = json.loads(d["tmdb_json"]) if d.get("tmdb_json") else {}
+        return d
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def recuperar_fila_travada_startup():
+    """Recupera registros órfãos em PROCESSING após crash/reinício do serviço."""
+    recuperados_concluidos = 0
+    reenfileirados = 0
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, media_id, titulo FROM fila WHERE status = 'PROCESSING'")
+        orfaos = cursor.fetchall()
+        for row in orfaos:
+            item_id = row["id"]
+            media_id = row["media_id"]
+            cursor.execute(
+                "SELECT caminho_strm, status FROM midias WHERE media_id = ? LIMIT 1",
+                (media_id,),
+            )
+            midia = cursor.fetchone()
+            strm_valido = (
+                midia is not None
+                and midia["status"] == "COMPLETED"
+                and midia["caminho_strm"]
+                and os.path.exists(midia["caminho_strm"])
+                and os.path.getsize(midia["caminho_strm"]) > 0
+            )
+            if strm_valido:
+                cursor.execute(
+                    "UPDATE fila SET status = 'COMPLETED', progresso_texto = '✅ Concluído (recuperado após reinício)', erro_msg = NULL WHERE id = ?",
+                    (item_id,),
+                )
+                recuperados_concluidos += 1
+            else:
+                cursor.execute(
+                    "UPDATE fila SET status = 'PENDING', progresso_texto = '🔄 Reenfileirado após reinício do serviço', erro_msg = NULL WHERE id = ?",
+                    (item_id,),
+                )
+                reenfileirados += 1
+        conn.commit()
+
+    if recuperados_concluidos or reenfileirados:
+        logger.warning(
+            f"🧹 Recuperação de fila no startup: {recuperados_concluidos} concluído(s), {reenfileirados} reenfileirado(s) de PROCESSING."
+        )
+    return {"concluidos": recuperados_concluidos, "reenfileirados": reenfileirados}
+
+
 def atualizar_status_fila(item_id, status, progresso_texto=None, erro_msg=None):
     agora = time.monotonic()
     with _PROGRESSO_LOCK:

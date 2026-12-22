@@ -758,9 +758,15 @@ async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict,
                                             last_dl_tg_time = now
                                     last_dl_log_time = now
                 finally:
-                    await resp_ctx.__aexit__(None, None, None)
+                    try:
+                        await asyncio.wait_for(resp_ctx.__aexit__(None, None, None), timeout=10.0)
+                    except Exception:
+                        pass
             finally:
-                await session.close()
+                try:
+                    await asyncio.wait_for(session.close(), timeout=10.0)
+                except Exception:
+                    pass
         except asyncio.TimeoutError:
             pct_dl = (downloaded_bytes / total_bytes * 100) if total_bytes > 0 else 0.0
             raise ValueError(f"Timeout de leitura (sock_read=30s) no download aos {pct_dl:.1f}% ({downloaded_bytes / (1024*1024):.1f} MB).")

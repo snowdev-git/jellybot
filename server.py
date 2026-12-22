@@ -17,6 +17,8 @@ from database import (
     remover_midia,
     adicionar_a_fila,
     obter_proximo_fila,
+    reivindicar_proximo_fila,
+    recuperar_fila_travada_startup,
     atualizar_status_fila,
     listar_fila,
     remover_item_fila,
@@ -39,6 +41,9 @@ from downloader import (
 # 1. ESTADO GLOBAL & FUNÇÕES AUXILIARES
 # ==============================================================================
 FILA_PAUSADA = False
+_WORKER_TASK = None
+_WORKER_LOCK = asyncio.Lock()
+_ITEM_ATUAL_ID = None
 _CACHE_STATUS_SERIES = {}
 _TTL_CACHE_SERIES = 1800
 _ULTIMA_PREVIA_ADICAO = {
@@ -272,96 +277,113 @@ async def avaliar_estado_serie_tmdb(session: aiohttp.ClientSession, tmdb_id: str
 # 2. WORKER DA FILA DE PROCESSAMENTO
 # ==============================================================================
 async def worker_fila_processamento():
-    global FILA_PAUSADA
-    logger.info("⚙️ Worker de Fila de Espera iniciado e monitorando novas solicitações...")
+    global FILA_PAUSADA, _ITEM_ATUAL_ID
+    logger.info("⚙️ Worker de Fila de Espera iniciado (concorrência estrita: 1 item por vez)...")
     while True:
         try:
-            if not FILA_PAUSADA:
-                item = obter_proximo_fila()
-                if item:
-                    item_id = item['id']
-                    titulo = item['titulo']
-                    qualidade = item['qualidade']
-                    url_fonte = item['url_fonte']
-                    tipo = item['tipo']
-                    tmdb_info = item['tmdb_info']
-                    headers_extra = tmdb_info.get("headers_extra") if isinstance(tmdb_info, dict) else None
+            if not FILA_PAUSADA and not _WORKER_LOCK.locked():
+                async with _WORKER_LOCK:
+                    if FILA_PAUSADA:
+                        await asyncio.sleep(2)
+                        continue
+                    item = reivindicar_proximo_fila()
+                    if item:
+                        item_id = item['id']
+                        titulo = item['titulo']
+                        qualidade = item['qualidade']
+                        url_fonte = item['url_fonte']
+                        tipo = item['tipo']
+                        tmdb_info = item['tmdb_info']
+                        headers_extra = tmdb_info.get("headers_extra") if isinstance(tmdb_info, dict) else None
 
-                    logger.info(f"▶️ [FILA] A iniciar processamento do item: {titulo}")
-
-                    if url_fonte == "AUTO_SEARCH_DUBLADO" or not url_fonte:
-                        atualizar_status_fila(item_id, 'PROCESSING', '🔍 Buscando fonte DUBLADA atualizada...')
-
-                        tmdb_id = tmdb_info.get('id')
-                        season_num = tmdb_info.get('season_number', 1)
-                        ep_num = tmdb_info.get('episode_number', 1)
-
-                        url_tmdb = f"https://api.themoviedb.org/3/tv/{tmdb_id}?api_key={Config.TMDB_API_KEY}&language=pt-BR&append_to_response=external_ids"
-                        imdb_id = None
+                        _ITEM_ATUAL_ID = item_id
                         try:
-                            async with aiohttp.ClientSession() as session:
-                                async with session.get(url_tmdb, timeout=aiohttp.ClientTimeout(total=10)) as resp_tv:
-                                    if resp_tv.status == 200:
-                                        res_tv = await resp_tv.json()
-                                        imdb_id = res_tv.get('external_ids', {}).get('imdb_id')
-                        except Exception:
-                            imdb_id = None
+                            logger.info(f"▶️ [FILA] A iniciar processamento do item #{item_id}: {titulo}")
 
-                        if not imdb_id:
-                            atualizar_status_fila(item_id, 'FAILED', '❌ IMDB ID não encontrado', erro_msg='Sem IMDB ID')
-                            await notificar_telegram_admin(f"❌ **Falha ao buscar fonte:** `{titulo}` (IMDB ID não encontrado)")
-                            await asyncio.sleep(2)
-                            continue
+                            if url_fonte == "AUTO_SEARCH_DUBLADO" or not url_fonte:
+                                atualizar_status_fila(item_id, 'PROCESSING', '🔍 Buscando fonte DUBLADA atualizada...')
 
-                        opcoes = await buscar_fontes_indexadores("series", imdb_id, int(season_num), int(ep_num))
-                        dublados = [opt for opt in opcoes if e_fonte_dublada(opt.get('qualidade', ''))]
+                                tmdb_id = tmdb_info.get('id')
+                                season_num = tmdb_info.get('season_number', 1)
+                                ep_num = tmdb_info.get('episode_number', 1)
 
-                        if not dublados:
-                            atualizar_status_fila(item_id, 'FAILED', '❌ Nenhuma fonte DUBLADA encontrada', erro_msg='Sem links dublados')
-                            await notificar_telegram_admin(f"⚠️ **Item pulado (Sem fonte DUBLADA):** `{titulo}`\nNenhuma opção dublada encontrada no momento do download.")
-                            await asyncio.sleep(2)
-                            continue
+                                url_tmdb = f"https://api.themoviedb.org/3/tv/{tmdb_id}?api_key={Config.TMDB_API_KEY}&language=pt-BR&append_to_response=external_ids"
+                                imdb_id = None
+                                try:
+                                    async with aiohttp.ClientSession() as session:
+                                        async with session.get(url_tmdb, timeout=aiohttp.ClientTimeout(total=10)) as resp_tv:
+                                            if resp_tv.status == 200:
+                                                res_tv = await resp_tv.json()
+                                                imdb_id = res_tv.get('external_ids', {}).get('imdb_id')
+                                except Exception:
+                                    imdb_id = None
 
-                        fonte_escolhida = dublados[0]
-                        url_fonte = fonte_escolhida['url']
-                        qualidade = fonte_escolhida['qualidade']
-                        headers_extra = fonte_escolhida.get('headers') or headers_extra
+                                if not imdb_id:
+                                    atualizar_status_fila(item_id, 'FAILED', '❌ IMDB ID não encontrado', erro_msg='Sem IMDB ID')
+                                    await notificar_telegram_admin(f"❌ **Falha ao buscar fonte:** `{titulo}` (IMDB ID não encontrado)")
+                                    await asyncio.sleep(2)
+                                    continue
 
-                    msg_inicio = f"⏳ **[JellyBot Web] Processamento Iniciado:**\n🎬 `{titulo}`\n🎧 Qualidade: `{qualidade}`"
-                    await notificar_telegram_admin(msg_inicio)
+                                opcoes = await buscar_fontes_indexadores("series", imdb_id, int(season_num), int(ep_num))
+                                dublados = [opt for opt in opcoes if e_fonte_dublada(opt.get('qualidade', ''))]
 
-                    atualizar_status_fila(item_id, 'PROCESSING', '⏳ A verificar fonte de vídeo...')
+                                if not dublados:
+                                    atualizar_status_fila(item_id, 'FAILED', '❌ Nenhuma fonte DUBLADA encontrada', erro_msg='Sem links dublados')
+                                    await notificar_telegram_admin(f"⚠️ **Item pulado (Sem fonte DUBLADA):** `{titulo}`\nNenhuma opção dublada encontrada no momento do download.")
+                                    await asyncio.sleep(2)
+                                    continue
 
-                    def callback_progresso(msg_status):
-                        atualizar_status_fila(item_id, 'PROCESSING', str(msg_status))
+                                fonte_escolhida = dublados[0]
+                                url_fonte = fonte_escolhida['url']
+                                qualidade = fonte_escolhida['qualidade']
+                                headers_extra = fonte_escolhida.get('headers') or headers_extra
 
-                    sucesso, msg_res, caminho_strm = await processar_e_hospedar_midia(
-                        url_fonte=url_fonte,
-                        tipo=tipo,
-                        tmdb_info=tmdb_info,
-                        qualidade=qualidade,
-                        progress_callback=callback_progresso,
-                        headers_extra=headers_extra,
-                    )
+                            if FILA_PAUSADA:
+                                resetar_item_fila(item_id)
+                                logger.info(f"⏸️ [FILA] Fila pausada antes do download; item #{item_id} devolvido para PENDING.")
+                                await asyncio.sleep(2)
+                                continue
 
-                    if sucesso:
-                        if tipo == "series" and tmdb_info.get("id"):
-                            _CACHE_STATUS_SERIES.pop(str(tmdb_info.get("id")), None)
-                        atualizar_status_fila(item_id, 'COMPLETED', '✅ Processado com sucesso e ativo no Jellyfin!')
-                        logger.info(f"🎉 [FILA] Item {titulo} concluído com sucesso!")
-                        msg_sucesso = (
-                            f"🎉 **[JellyBot Web] Mídia Concluída com Sucesso!**\n\n"
-                            f"🎬 **Mídia:** `{titulo}`\n"
-                            f"🎧 **Qualidade:** `{qualidade}`\n"
-                            f"📂 **Caminho .strm:** `{caminho_strm}`\n\n"
-                            f"👉 _Disponível no Jellyfin!_"
-                        )
-                        await notificar_telegram_admin(msg_sucesso, caminho_file=caminho_strm)
-                    else:
-                        atualizar_status_fila(item_id, 'FAILED', '❌ Falha ao processar', erro_msg=str(msg_res))
-                        logger.error(f"❌ [FILA] Falha no item {titulo}: {msg_res}")
-                        msg_erro = f"❌ **[JellyBot Web] Falha ao Processar:**\n🎬 `{titulo}`\n⚠️ Erro: `{msg_res}`"
-                        await notificar_telegram_admin(msg_erro)
+                            msg_inicio = f"⏳ **[JellyBot Web] Processamento Iniciado:**\n🎬 `{titulo}`\n🎧 Qualidade: `{qualidade}`"
+                            await notificar_telegram_admin(msg_inicio)
+
+                            atualizar_status_fila(item_id, 'PROCESSING', '⏳ A verificar fonte de vídeo...')
+
+                            def callback_progresso(msg_status):
+                                atualizar_status_fila(item_id, 'PROCESSING', str(msg_status))
+
+                            sucesso, msg_res, caminho_strm = await processar_e_hospedar_midia(
+                                url_fonte=url_fonte,
+                                tipo=tipo,
+                                tmdb_info=tmdb_info,
+                                qualidade=qualidade,
+                                progress_callback=callback_progresso,
+                                headers_extra=headers_extra,
+                            )
+
+                            if sucesso:
+                                if tipo == "series" and tmdb_info.get("id"):
+                                    _CACHE_STATUS_SERIES.pop(str(tmdb_info.get("id")), None)
+                                atualizar_status_fila(item_id, 'COMPLETED', '✅ Processado com sucesso e ativo no Jellyfin!')
+                                logger.info(f"🎉 [FILA] Item #{item_id} ({titulo}) concluído com sucesso!")
+                                msg_sucesso = (
+                                    f"🎉 **[JellyBot Web] Mídia Concluída com Sucesso!**\n\n"
+                                    f"🎬 **Mídia:** `{titulo}`\n"
+                                    f"🎧 **Qualidade:** `{qualidade}`\n"
+                                    f"📂 **Caminho .strm:** `{caminho_strm}`\n\n"
+                                    f"👉 _Disponível no Jellyfin!_"
+                                )
+                                await notificar_telegram_admin(msg_sucesso, caminho_file=caminho_strm)
+                            else:
+                                atualizar_status_fila(item_id, 'FAILED', '❌ Falha ao processar', erro_msg=str(msg_res))
+                                logger.error(f"❌ [FILA] Falha no item #{item_id} ({titulo}): {msg_res}")
+                                msg_erro = f"❌ **[JellyBot Web] Falha ao Processar:**\n🎬 `{titulo}`\n⚠️ Erro: `{msg_res}`"
+                                await notificar_telegram_admin(msg_erro)
+                        except Exception as item_err:
+                            atualizar_status_fila(item_id, 'FAILED', '❌ Erro inesperado no worker', erro_msg=str(item_err))
+                            logger.error(f"❌ [FILA] Exceção não tratada no item #{item_id} ({titulo}): {item_err}")
+                        finally:
+                            _ITEM_ATUAL_ID = None
 
             await asyncio.sleep(3)
         except Exception as e:
@@ -1159,6 +1181,8 @@ async def api_get_queue(request):
         "fila": fila,
         "salvos": salvos,
         "fila_pausada": FILA_PAUSADA,
+        "em_execucao_id": _ITEM_ATUAL_ID,
+        "ativos_reais": 1 if _ITEM_ATUAL_ID is not None else 0,
         "ultima_previa": _ULTIMA_PREVIA_ADICAO
     })
 
@@ -2312,20 +2336,21 @@ async def handle_web_app(request):
             return limpo || 'Outros';
         }
 
-        function renderPreviaPanel(filaCompleta, ultimaPrevia) {
+        function renderPreviaPanel(filaCompleta, ultimaPrevia, ativosReais = null, emExecucaoId = null) {
             const panelEl = document.getElementById('preview-panel');
             if (!panelEl) return;
 
             const ativos = (filaCompleta || []).filter(i => i.status === 'PROCESSING');
+            const totalAtivos = ativosReais !== null && ativosReais !== undefined ? ativosReais : ativos.length;
             let ativoHtml = '';
             if (ativos.length > 0) {
-                const atual = ativos[0];
+                const atual = ativos.find(i => emExecucaoId !== null && String(i.id) === String(emExecucaoId)) || ativos[0];
                 const prog = (atual.progresso_texto || 'Processando...').replace(/\\n/g, '<br>').replace(/`/g, '');
                 ativoHtml = `
                 <div class="glass p-4 rounded-2xl border border-sky-500/40 space-y-2">
                     <div class="flex items-center justify-between">
                         <span class="text-xs font-black uppercase tracking-wider text-sky-400"><i class="fa-solid fa-satellite-dish mr-1.5 animate-pulse"></i>Baixando Agora</span>
-                        <span class="text-xs font-bold text-slate-400">${ativos.length} ativo(s)</span>
+                        <span class="text-xs font-bold text-slate-400">${totalAtivos} ativo(s)</span>
                     </div>
                     <p class="font-extrabold text-white text-sm">${atual.titulo}</p>
                     <p class="text-xs text-slate-300 font-mono bg-slate-950/80 p-2.5 rounded-xl border border-slate-800">${prog}</p>
@@ -2414,7 +2439,7 @@ async def handle_web_app(request):
             }
 
             const filaTotal = data.fila || [];
-            renderPreviaPanel(filaTotal, data.ultima_previa);
+            renderPreviaPanel(filaTotal, data.ultima_previa, data.ativos_reais, data.em_execucao_id);
 
             let qHtml = '';
             const queueListEl = document.getElementById('queue-list');
@@ -2568,7 +2593,9 @@ class _FiltroAccessLogPolling(logging.Filter):
 
 
 async def iniciar_servidor():
+    global _WORKER_TASK
     init_db()
+    recuperar_fila_travada_startup()
     access_logger = logging.getLogger("aiohttp.access")
     if not any(isinstance(f, _FiltroAccessLogPolling) for f in access_logger.filters):
         access_logger.addFilter(_FiltroAccessLogPolling())
@@ -2578,7 +2605,8 @@ async def iniciar_servidor():
     else:
         logger.warning("⚠️ TELEGRAM_TOKEN não configurado; iniciando servidor HTTP sem autenticação de bot.")
 
-    asyncio.create_task(worker_fila_processamento())
+    if _WORKER_TASK is None or _WORKER_TASK.done():
+        _WORKER_TASK = asyncio.create_task(worker_fila_processamento())
 
     app = web.Application()
 
