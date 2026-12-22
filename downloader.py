@@ -9,8 +9,8 @@ import aiohttp
 from urllib.parse import urlparse, urlunparse, urljoin, quote
 from telethon import helpers
 from telethon.errors import FloodWaitError
-from telethon.tl.functions.upload import SaveBigFilePartRequest
-from telethon.tl.types import InputFileBig
+from telethon.tl.functions.upload import SaveBigFilePartRequest, SaveFilePartRequest
+from telethon.tl.types import InputFileBig, InputFile
 
 from config import Config
 from logger import logger
@@ -24,6 +24,9 @@ from database import (
 from telegram_client import client
 
 LIMITE_PARTE_BYTES = int(1.8 * 1024 * 1024 * 1024)
+PART_SIZE_KB_PADRAO = 512
+TAMANHO_PARTE_TELEGRAM_BYTES = PART_SIZE_KB_PADRAO * 1024  # 524288 bytes (máximo seguro MTProto)
+MAX_MTPROTO_PAYLOAD_BYTES = 1048576  # Limite rígido de 1 MB por frame MTProto no Telethon
 
 VIDEO_MAGIC_BYTES = [
     b'\x00\x00\x00\x18ftyp', b'\x00\x00\x00\x20ftyp', b'\x00\x00\x00\x1cftyp',
@@ -566,8 +569,9 @@ async def dividir_arquivo_binario_async(caminho_arquivo: str, tamanho_max_bytes:
 
 async def upload_paralelo_telegram(caminho_arquivo: str, progress_callback=None, max_workers: int = 4):
     tamanho_total = os.path.getsize(caminho_arquivo)
-    tamanho_parte = 1024 * 1024
+    tamanho_parte = TAMANHO_PARTE_TELEGRAM_BYTES
     total_partes = math.ceil(tamanho_total / tamanho_parte)
+    usar_big_file = tamanho_total > (10 * 1024 * 1024)
     workers_efetivos = min(max(1, int(max_workers or 4)), 4)
     semaforo = asyncio.Semaphore(workers_efetivos)
     bytes_enviados = 0
@@ -592,20 +596,34 @@ async def upload_paralelo_telegram(caminho_arquivo: str, progress_callback=None,
                     try:
                         f.seek(idx_parte * tamanho_parte)
                         chunk = f.read(tamanho_parte)
+                        if not chunk:
+                            continue
+
+                        if usar_big_file:
+                            req = SaveBigFilePartRequest(
+                                file_id=file_id,
+                                file_part=idx_parte,
+                                file_total_parts=total_partes,
+                                bytes=chunk,
+                            )
+                        else:
+                            req = SaveFilePartRequest(
+                                file_id=file_id,
+                                file_part=idx_parte,
+                                bytes=chunk,
+                            )
+
+                        payload_len = len(bytes(req))
+                        if payload_len > MAX_MTPROTO_PAYLOAD_BYTES:
+                            raise ValueError(
+                                f"Payload MTProto excede limite seguro ({payload_len} > {MAX_MTPROTO_PAYLOAD_BYTES} bytes)."
+                            )
 
                         ultimo_erro = None
                         for tentativa in range(1, 4):
                             try:
                                 async with semaforo:
-                                    await asyncio.wait_for(
-                                        client(SaveBigFilePartRequest(
-                                            file_id=file_id,
-                                            file_part=idx_parte,
-                                            file_total_parts=total_partes,
-                                            bytes=chunk,
-                                        )),
-                                        timeout=45.0,
-                                    )
+                                    await asyncio.wait_for(client(req), timeout=45.0)
                                 ultimo_erro = None
                                 break
                             except FloodWaitError as fw:
@@ -636,18 +654,26 @@ async def upload_paralelo_telegram(caminho_arquivo: str, progress_callback=None,
         duracao = time.monotonic() - t_inicio
         mb = tamanho_total / (1024 * 1024)
         vel = mb / duracao if duracao > 0 else 0.0
-        logger.info(f"📤 [ETAPA 3/3] upload_telegram paralelo concluído: {mb:.1f} MB em {duracao:.1f}s ({vel:.2f} MB/s, {workers_efetivos} workers)")
-        return InputFileBig(id=file_id, parts=total_partes, name=os.path.basename(caminho_arquivo))
+        logger.info(f"📤 [ETAPA 3/3] upload_telegram paralelo concluído: {mb:.1f} MB em {duracao:.1f}s ({vel:.2f} MB/s, {PART_SIZE_KB_PADRAO} KB/parte, {workers_efetivos} workers)")
+        if usar_big_file:
+            return InputFileBig(id=file_id, parts=total_partes, name=os.path.basename(caminho_arquivo))
+        return InputFile(id=file_id, parts=total_partes, name=os.path.basename(caminho_arquivo), md5_checksum='')
     except Exception as e:
         pct_falha = (bytes_enviados / tamanho_total * 100) if tamanho_total > 0 else 0.0
-        logger.warning(f"⚠️ Upload paralelo falhou aos {pct_falha:.1f}% ({type(e).__name__}: {e}). Alternando para upload padrão com timeout...")
+        timeout_fallback = max(300.0, min(1800.0, tamanho_total / (256 * 1024)))
+        logger.warning(
+            f"⚠️ Upload paralelo falhou aos {pct_falha:.1f}% ({type(e).__name__}: {e}). "
+            f"Alternando para upload padrão ({PART_SIZE_KB_PADRAO} KB/parte, timeout={int(timeout_fallback)}s)..."
+        )
         try:
             return await asyncio.wait_for(
-                client.upload_file(caminho_arquivo, progress_callback=progress_callback, part_size_kb=512),
-                timeout=1800.0,
+                client.upload_file(caminho_arquivo, progress_callback=progress_callback, part_size_kb=PART_SIZE_KB_PADRAO),
+                timeout=timeout_fallback,
             )
         except Exception as e_fallback:
-            raise RuntimeError(f"Falha no upload para o Telegram (paralelo aos {pct_falha:.1f}% e fallback): {type(e_fallback).__name__}: {e_fallback}") from e_fallback
+            raise RuntimeError(
+                f"Falha no upload para o Telegram (paralelo aos {pct_falha:.1f}% e fallback): {type(e_fallback).__name__}: {e_fallback}"
+            ) from e_fallback
 
 
 async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict, qualidade: str, progress_callback=None, headers_extra: dict = None):
