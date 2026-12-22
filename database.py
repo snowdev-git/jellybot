@@ -1,16 +1,33 @@
 import sqlite3
 import os
 import json
+import time
+import threading
 from config import Config
 from logger import logger
 
 BASE_DIR = getattr(Config, 'BASE_DIR', os.path.dirname(os.path.abspath(__file__)))
 DB_PATH = os.getenv("JELLYBOT_DB_PATH") or os.path.join(BASE_DIR, "jellybot.db")
+_WAL_CONFIGURADO = set()
+_WAL_LOCK = threading.Lock()
+_PROGRESSO_THROTTLE = {}
+_PROGRESSO_LOCK = threading.Lock()
+PROGRESSO_THROTTLE_SEGUNDOS = 2.5
 
 
 def get_connection():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=10000;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    if DB_PATH not in _WAL_CONFIGURADO:
+        with _WAL_LOCK:
+            if DB_PATH not in _WAL_CONFIGURADO:
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL;")
+                    _WAL_CONFIGURADO.add(DB_PATH)
+                except sqlite3.Error as e:
+                    logger.warning(f"⚠️ Não foi possível ativar WAL no SQLite: {e}")
     return conn
 
 
@@ -214,6 +231,22 @@ def obter_proximo_fila():
 
 
 def atualizar_status_fila(item_id, status, progresso_texto=None, erro_msg=None):
+    agora = time.monotonic()
+    with _PROGRESSO_LOCK:
+        anterior = _PROGRESSO_THROTTLE.get(item_id)
+        if (
+            status == "PROCESSING"
+            and erro_msg is None
+            and anterior is not None
+            and anterior[1] == "PROCESSING"
+            and (agora - anterior[0]) < PROGRESSO_THROTTLE_SEGUNDOS
+        ):
+            return
+        if status == "PROCESSING":
+            _PROGRESSO_THROTTLE[item_id] = (agora, status, progresso_texto)
+        else:
+            _PROGRESSO_THROTTLE.pop(item_id, None)
+
     with get_connection() as conn:
         cursor = conn.cursor()
         if progresso_texto and erro_msg:

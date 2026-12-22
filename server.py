@@ -2,6 +2,7 @@ import os
 import re
 import json
 import time
+import logging
 import asyncio
 import requests
 import aiohttp
@@ -1842,22 +1843,32 @@ async def handle_web_app(request):
         }
 
         async function monitorarNotificacoesFila() {
+            if (document.hidden) return;
+            const secQueue = document.getElementById('sec-queue');
+            const secLib = document.getElementById('sec-library');
+            if ((secQueue && !secQueue.classList.contains('hidden')) || (secLib && !secLib.classList.contains('hidden'))) {
+                return;
+            }
             try {
                 const data = await fetch('/api/queue').then(r => r.json());
-                (data.fila || []).forEach(item => {
-                    const prevStatus = lastQueueState[item.id];
-                    if (prevStatus && prevStatus !== item.status) {
-                        if (item.status === 'PROCESSING') {
-                            showToast(`🚀 Download iniciado: ${item.titulo}`, 'warning');
-                        } else if (item.status === 'COMPLETED') {
-                            showToast(`🎉 Concluído: ${item.titulo}`, 'success');
-                        } else if (item.status === 'FAILED') {
-                            showToast(`❌ Falha: ${item.titulo}`, 'error');
-                        }
-                    }
-                    lastQueueState[item.id] = item.status;
-                });
+                processarNotificacoesFila(data);
             } catch (e) {}
+        }
+
+        function processarNotificacoesFila(data) {
+            (data.fila || []).forEach(item => {
+                const prevStatus = lastQueueState[item.id];
+                if (prevStatus && prevStatus !== item.status) {
+                    if (item.status === 'PROCESSING') {
+                        showToast(`🚀 Download iniciado: ${item.titulo}`, 'warning');
+                    } else if (item.status === 'COMPLETED') {
+                        showToast(`🎉 Concluído: ${item.titulo}`, 'success');
+                    } else if (item.status === 'FAILED') {
+                        showToast(`❌ Falha: ${item.titulo}`, 'error');
+                    }
+                }
+                lastQueueState[item.id] = item.status;
+            });
         }
 
         function mudarAba(t) {
@@ -2384,6 +2395,7 @@ async def handle_web_app(request):
 
         async function atualizarFilaEBiblioteca() {
             const data = await fetch('/api/queue').then(r => r.json());
+            processarNotificacoesFila(data);
             isQueuePaused = data.fila_pausada;
 
             const badge = document.getElementById('queue-status-badge');
@@ -2513,13 +2525,28 @@ async def handle_web_app(request):
             monitorarNotificacoesFila();
         });
 
-        setInterval(monitorarNotificacoesFila, 4000);
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden) {
+                const secQueue = document.getElementById('sec-queue');
+                const secLib = document.getElementById('sec-library');
+                if ((secQueue && !secQueue.classList.contains('hidden')) || (secLib && !secLib.classList.contains('hidden'))) {
+                    atualizarFilaEBiblioteca();
+                } else {
+                    monitorarNotificacoesFila();
+                }
+            }
+        });
 
         setInterval(() => {
-            if(!document.getElementById('sec-queue').classList.contains('hidden') || !document.getElementById('sec-library').classList.contains('hidden')) {
+            if (document.hidden) return;
+            const secQueue = document.getElementById('sec-queue');
+            const secLib = document.getElementById('sec-library');
+            if ((secQueue && !secQueue.classList.contains('hidden')) || (secLib && !secLib.classList.contains('hidden'))) {
                 atualizarFilaEBiblioteca();
+            } else {
+                monitorarNotificacoesFila();
             }
-        }, 3000);
+        }, 5000);
     </script>
 </body>
 </html>
@@ -2530,8 +2557,21 @@ async def handle_web_app(request):
 # ==============================================================================
 # 8. INICIALIZAÇÃO DO SERVIDOR HTTP
 # ==============================================================================
+class _FiltroAccessLogPolling(logging.Filter):
+    """Reduz ruído de polling 200 OK em /api/queue e /api/collector/seasons/status."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        if ('"GET /api/queue ' in msg or '"GET /api/collector/seasons/status ' in msg) and ' 200 ' in msg:
+            return False
+        return True
+
+
 async def iniciar_servidor():
     init_db()
+    access_logger = logging.getLogger("aiohttp.access")
+    if not any(isinstance(f, _FiltroAccessLogPolling) for f in access_logger.filters):
+        access_logger.addFilter(_FiltroAccessLogPolling())
     if Config.TELEGRAM_TOKEN:
         await client.start(bot_token=Config.TELEGRAM_TOKEN)
         logger.info("🤖 Sessão do Telethon iniciada no servidor HTTP.")

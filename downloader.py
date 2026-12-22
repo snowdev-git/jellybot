@@ -8,6 +8,7 @@ import requests
 import aiohttp
 from urllib.parse import urlparse, urlunparse, urljoin, quote
 from telethon import helpers
+from telethon.errors import FloodWaitError
 from telethon.tl.functions.upload import SaveBigFilePartRequest
 from telethon.tl.types import InputFileBig
 
@@ -563,54 +564,90 @@ async def dividir_arquivo_binario_async(caminho_arquivo: str, tamanho_max_bytes:
     return partes_criadas
 
 
-async def upload_paralelo_telegram(caminho_arquivo: str, progress_callback=None, max_workers: int = 6):
-    try:
-        tamanho_total = os.path.getsize(caminho_arquivo)
-        tamanho_parte = 1024 * 1024
-        total_partes = math.ceil(tamanho_total / tamanho_parte)
-        file_id = helpers.generate_random_long()
+async def upload_paralelo_telegram(caminho_arquivo: str, progress_callback=None, max_workers: int = 4):
+    tamanho_total = os.path.getsize(caminho_arquivo)
+    tamanho_parte = 1024 * 1024
+    total_partes = math.ceil(tamanho_total / tamanho_parte)
+    workers_efetivos = min(max(1, int(max_workers or 4)), 4)
+    semaforo = asyncio.Semaphore(workers_efetivos)
+    bytes_enviados = 0
+    lock = asyncio.Lock()
+    t_inicio = time.monotonic()
 
+    try:
+        file_id = helpers.generate_random_long()
         fila_partes = asyncio.Queue()
         for i in range(total_partes):
             await fila_partes.put(i)
 
-        bytes_enviados = 0
-        lock = asyncio.Lock()
-
         async def worker():
             nonlocal bytes_enviados
             with open(caminho_arquivo, 'rb') as f:
-                while not fila_partes.empty():
+                while True:
                     try:
                         idx_parte = fila_partes.get_nowait()
                     except asyncio.QueueEmpty:
                         break
 
-                    f.seek(idx_parte * tamanho_parte)
-                    chunk = f.read(tamanho_parte)
+                    try:
+                        f.seek(idx_parte * tamanho_parte)
+                        chunk = f.read(tamanho_parte)
 
-                    await client(SaveBigFilePartRequest(
-                        file_id=file_id,
-                        file_part=idx_parte,
-                        file_total_parts=total_partes,
-                        bytes=chunk
-                    ))
+                        ultimo_erro = None
+                        for tentativa in range(1, 4):
+                            try:
+                                async with semaforo:
+                                    await asyncio.wait_for(
+                                        client(SaveBigFilePartRequest(
+                                            file_id=file_id,
+                                            file_part=idx_parte,
+                                            file_total_parts=total_partes,
+                                            bytes=chunk,
+                                        )),
+                                        timeout=45.0,
+                                    )
+                                ultimo_erro = None
+                                break
+                            except FloodWaitError as fw:
+                                ultimo_erro = fw
+                                espera = min(int(getattr(fw, "seconds", 5)) + 1, 30)
+                                logger.warning(f"⏳ FloodWait no upload Telegram (parte {idx_parte + 1}/{total_partes}); aguardando {espera}s...")
+                                await asyncio.sleep(espera)
+                            except (asyncio.TimeoutError, OSError, ConnectionError) as err_part:
+                                ultimo_erro = err_part
+                                logger.warning(f"⚠️ Falha transitória na parte {idx_parte + 1}/{total_partes} (tentativa {tentativa}/3): {type(err_part).__name__}")
+                                await asyncio.sleep(1.5 * tentativa)
 
-                    async with lock:
-                        bytes_enviados += len(chunk)
-                        if progress_callback:
-                            progress_callback(bytes_enviados, tamanho_total)
+                        if ultimo_erro is not None:
+                            raise ultimo_erro
 
-                    fila_partes.task_done()
+                        async with lock:
+                            bytes_enviados += len(chunk)
+                            if progress_callback:
+                                progress_callback(bytes_enviados, tamanho_total)
+                    finally:
+                        fila_partes.task_done()
+
                     await asyncio.sleep(0)
 
-        workers = [asyncio.create_task(worker()) for _ in range(max_workers)]
+        workers = [asyncio.create_task(worker()) for _ in range(workers_efetivos)]
         await asyncio.gather(*workers)
 
+        duracao = time.monotonic() - t_inicio
+        mb = tamanho_total / (1024 * 1024)
+        vel = mb / duracao if duracao > 0 else 0.0
+        logger.info(f"📤 [ETAPA 3/3] upload_telegram paralelo concluído: {mb:.1f} MB em {duracao:.1f}s ({vel:.2f} MB/s, {workers_efetivos} workers)")
         return InputFileBig(id=file_id, parts=total_partes, name=os.path.basename(caminho_arquivo))
     except Exception as e:
-        logger.warning(f"⚠️ Envio paralelo alternado para padrão: {e}")
-        return await client.upload_file(caminho_arquivo, progress_callback=progress_callback, part_size_kb=512)
+        pct_falha = (bytes_enviados / tamanho_total * 100) if tamanho_total > 0 else 0.0
+        logger.warning(f"⚠️ Upload paralelo falhou aos {pct_falha:.1f}% ({type(e).__name__}: {e}). Alternando para upload padrão com timeout...")
+        try:
+            return await asyncio.wait_for(
+                client.upload_file(caminho_arquivo, progress_callback=progress_callback, part_size_kb=512),
+                timeout=1800.0,
+            )
+        except Exception as e_fallback:
+            raise RuntimeError(f"Falha no upload para o Telegram (paralelo aos {pct_falha:.1f}% e fallback): {type(e_fallback).__name__}: {e_fallback}") from e_fallback
 
 
 async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict, qualidade: str, progress_callback=None, headers_extra: dict = None):
@@ -645,12 +682,15 @@ async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict,
             raise ValueError("URL de origem indisponível ou bloqueada após resolução.")
         headers_download = montar_headers_stream(headers_efetivos)
 
-        logger.info(f"⏳ A iniciar download temporário assíncrono: {nome_base}")
+        t_dl_etapa = time.monotonic()
+        logger.info(f"⬇️ [ETAPA 1/3] Download iniciado: {nome_base}")
         if progress_callback:
             progress_callback("⏳ **A verificar disponibilidade da mídia...**")
 
+        downloaded_bytes = 0
+        total_bytes = 0
         try:
-            timeout_cfg = aiohttp.ClientTimeout(total=None, connect=30, sock_read=30)
+            timeout_cfg = aiohttp.ClientTimeout(total=None, connect=30, sock_connect=30, sock_read=30)
             session = aiohttp.ClientSession(
                 headers=headers_download,
                 timeout=timeout_cfg,
@@ -721,13 +761,26 @@ async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict,
                     await resp_ctx.__aexit__(None, None, None)
             finally:
                 await session.close()
+        except asyncio.TimeoutError:
+            pct_dl = (downloaded_bytes / total_bytes * 100) if total_bytes > 0 else 0.0
+            raise ValueError(f"Timeout de leitura (sock_read=30s) no download aos {pct_dl:.1f}% ({downloaded_bytes / (1024*1024):.1f} MB).")
         except Exception as err:
-            raise ValueError(f"Falha na conexão de download assíncrono: {err}")
+            pct_dl = (downloaded_bytes / total_bytes * 100) if total_bytes > 0 else 0.0
+            sufixo_pct = f" aos {pct_dl:.1f}%" if total_bytes > 0 and downloaded_bytes > 0 else ""
+            raise ValueError(f"Falha na conexão de download assíncrono{sufixo_pct}: {err}")
+
+        dl_dur = time.monotonic() - t_dl_etapa
+        dl_mb_final = os.path.getsize(caminho_temp) / (1024 * 1024) if os.path.exists(caminho_temp) else 0.0
+        dl_vel = dl_mb_final / dl_dur if dl_dur > 0 else 0.0
+        logger.info(f"✅ [ETAPA 1/3] Download concluído: {nome_base} ({dl_mb_final:.1f} MB em {dl_dur:.1f}s, {dl_vel:.2f} MB/s)")
 
         if not os.path.exists(caminho_temp) or os.path.getsize(caminho_temp) < 3000000:
             raise ValueError("O ficheiro baixado é demasiado pequeno ou ficou incompleto.")
 
+        t_split_etapa = time.monotonic()
         partes_divididas = await dividir_arquivo_binario_async(caminho_temp, LIMITE_PARTE_BYTES)
+        split_dur = time.monotonic() - t_split_etapa
+        logger.info(f"✂️ [ETAPA 2/3] Split concluído: {len(partes_divididas)} parte(s) em {split_dur:.2f}s")
 
         titulo = tmdb_info.get('title') or tmdb_info.get('name') or nome_base
         data_rel = tmdb_info.get('release_date') or tmdb_info.get('first_air_date') or 'N/A'
@@ -736,6 +789,7 @@ async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict,
         sinopse = tmdb_info.get('overview', 'Sem sinopse disponível.')
         sinopse_corta = sinopse[:220] + "..." if len(sinopse) > 220 else sinopse
 
+        t_up_etapa = time.monotonic()
         msg_ids_salvos = []
         for idx_p, arq_parte in enumerate(partes_divididas):
             tag_parte = f" (Bloco {idx_p+1}/{len(partes_divididas)})" if len(partes_divididas) > 1 else ""
@@ -745,9 +799,16 @@ async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict,
                 f"🎧 **Qualidade:** {qualidade}\n\n"
                 f"📝 **Sinopse:** {sinopse_corta}"
             )
-            handle_arquivo = await upload_paralelo_telegram(arq_parte, max_workers=6)
-            msg = await client.send_file(Config.CANAL_STORAGE_ID, handle_arquivo, caption=legenda, parse_mode='md')
+            if progress_callback:
+                progress_callback(f"📤 **A enviar para o Telegram{tag_parte}...**")
+            handle_arquivo = await upload_paralelo_telegram(arq_parte, max_workers=4)
+            msg = await asyncio.wait_for(
+                client.send_file(Config.CANAL_STORAGE_ID, handle_arquivo, caption=legenda, parse_mode='md'),
+                timeout=120.0,
+            )
             msg_ids_salvos.append(str(msg.id))
+        up_dur = time.monotonic() - t_up_etapa
+        logger.info(f"✅ [ETAPA 3/3] Upload Telegram completo: {nome_base} ({len(msg_ids_salvos)} parte(s) em {up_dur:.1f}s)")
 
         url_stream = f"http://{Config.IP_SERVIDOR}:{Config.PORTA_STREAM_LOCAL}/stream/{media_id}"
         with open(caminho_strm, "w", encoding="utf-8") as f:

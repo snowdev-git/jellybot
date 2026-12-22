@@ -10,5 +10,9 @@ if not Config.TELEGRAM_API_ID or not Config.TELEGRAM_API_HASH:
 client = TelegramClient(
     os.path.join(BASE_DIR, "jellybot_session"),
     Config.TELEGRAM_API_ID,
-    Config.TELEGRAM_API_HASH
+    Config.TELEGRAM_API_HASH,
+    connection_retries=5,
+    retry_delay=2,
+    request_retries=5,
+    timeout=30,
 )
