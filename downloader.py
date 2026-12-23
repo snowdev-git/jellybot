@@ -567,12 +567,12 @@ async def dividir_arquivo_binario_async(caminho_arquivo: str, tamanho_max_bytes:
     return partes_criadas
 
 
-async def upload_paralelo_telegram(caminho_arquivo: str, progress_callback=None, max_workers: int = 4):
+async def upload_paralelo_telegram(caminho_arquivo: str, progress_callback=None, max_workers: int = 3):
     tamanho_total = os.path.getsize(caminho_arquivo)
     tamanho_parte = TAMANHO_PARTE_TELEGRAM_BYTES
     total_partes = math.ceil(tamanho_total / tamanho_parte)
     usar_big_file = tamanho_total > (10 * 1024 * 1024)
-    workers_efetivos = min(max(1, int(max_workers or 4)), 4)
+    workers_efetivos = min(max(1, int(max_workers or 3)), 3)
     semaforo = asyncio.Semaphore(workers_efetivos)
     bytes_enviados = 0
     lock = asyncio.Lock()
@@ -623,7 +623,7 @@ async def upload_paralelo_telegram(caminho_arquivo: str, progress_callback=None,
                         for tentativa in range(1, 4):
                             try:
                                 async with semaforo:
-                                    await asyncio.wait_for(client(req), timeout=45.0)
+                                    await asyncio.wait_for(client(req), timeout=60.0)
                                 ultimo_erro = None
                                 break
                             except FloodWaitError as fw:
@@ -833,7 +833,27 @@ async def processar_e_hospedar_midia(url_fonte: str, tipo: str, tmdb_info: dict,
             )
             if progress_callback:
                 progress_callback(f"📤 **A enviar para o Telegram{tag_parte}...**")
-            handle_arquivo = await upload_paralelo_telegram(arq_parte, max_workers=4)
+
+            ultimo_up_cb = [0.0]
+
+            def _cb_upload_parte(enviados, total):
+                if not progress_callback or total <= 0:
+                    return
+                agora_cb = time.monotonic()
+                if (agora_cb - ultimo_up_cb[0]) >= 5.0 or enviados >= total:
+                    ultimo_up_cb[0] = agora_cb
+                    pct_up = (enviados / total) * 100
+                    mb_env = enviados / (1024 * 1024)
+                    mb_tot = total / (1024 * 1024)
+                    progress_callback(
+                        f"📤 **A enviar para o Telegram{tag_parte}...**\n📊 `{pct_up:.1f}%` ({mb_env:.1f}/{mb_tot:.1f} MB)"
+                    )
+
+            handle_arquivo = await upload_paralelo_telegram(
+                arq_parte,
+                progress_callback=_cb_upload_parte,
+                max_workers=3,
+            )
             msg = await asyncio.wait_for(
                 client.send_file(Config.CANAL_STORAGE_ID, handle_arquivo, caption=legenda, parse_mode='md'),
                 timeout=120.0,
